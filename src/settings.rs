@@ -424,17 +424,17 @@ impl Settings {
     /// 放在函数里会让单元测试的结果随机器状态变化。
     ///
     /// `id_free` 用来判断某个候选 id 还能不能用。除了"没有实例正占着这个 id"，
-    /// 调用方还必须把**磁盘上已存在的 DSH_HOME 目录**算进去，原因见
-    /// [`crate::config::instance_home_dir`]：删实例**不会**删它的 DSH_HOME，
-    /// 所以 `inst2` 这个 id 在实例删掉之后仍然对应着一个装满数据的目录。
-    /// 新实例若复用了同一个 id，就会悄无声息地接管上一个实例的 profile 与登录凭据。
+    /// 调用方还必须把**磁盘上已存在的实例数据目录**算进去（
+    /// [`crate::config::existing_instance_ids`] 扫的 `instances/<id>` 与旧的
+    /// `homes/<id>`）：只要那份目录还在，`inst2` 这个 id 就仍然对应着一个装满数据的
+    /// 目录。新实例若复用了同一个 id，就会悄无声息地接管上一个实例的 profile 与登录凭据。
     pub fn new_instance(
         &self,
         name: String,
         version: String,
         id_free: impl Fn(&str) -> bool,
     ) -> InstanceConfig {
-        // id 要与已有实例、以及磁盘上遗留的 home 目录都区分开
+        // id 要与已有实例、以及磁盘上遗留的数据目录都区分开
         let mut n = self.instances.len() + 1;
         while !id_free(&format!("inst{}", n)) {
             n += 1;
@@ -623,8 +623,12 @@ mod tests {
         assert_eq!(ports, vec![3080, 3081, 3082, 3083]);
     }
 
-    /// 删实例**不删**它的 DSH_HOME，所以新实例绝不能复用被删掉的 id——
-    /// 否则新实例会直接接管上一个实例的 profile 与登录凭据。
+    /// 新建实例必须避开**磁盘上已存在数据**的 id，否则会直接接管那份
+    /// profile、插件与登录凭据。
+    ///
+    /// 正常删除不会留残骸——删实例删的是 `instances/<id>` 整个目录
+    /// （[`crate::config::remove_instance_dir`]）。这里模拟的是「删了一半」：
+    /// 目录删除失败、手工删过设置、从备份还原等，那份数据仍在磁盘上。
     #[test]
     fn new_instance_skips_ids_with_leftover_homes() {
         let mut s = Settings::default();
@@ -632,13 +636,13 @@ mod tests {
         s.migrate_instances(); // 得到 default
         s.instances.push(s.clone().new_instance("b".into(), "0.1.7-rc.2".into(), |_| true)); // 得到 inst2
 
-        // 现在模拟：inst2 被删了，但 homes/inst2 还在磁盘上。
+        // 现在模拟：inst2 的配置没了，但磁盘上还留着它的数据目录。
         // id 生成必须跳过 inst2，落到 inst3。
         let leftover = ["inst2".to_string()];
         let cfg = s.new_instance("c".into(), "0.1.7-rc.2".into(), |id| {
             !leftover.contains(&id.to_string())
         });
-        assert_eq!(cfg.id, "inst3", "不能复用已被删除、但 home 目录还留着的 inst2");
+        assert_eq!(cfg.id, "inst3", "不能复用数据目录还留着的 inst2");
     }
 
     /// 反向确认：没有遗留目录时仍然从 inst2 开始（不要因为修 bug 把编号整体挪走）

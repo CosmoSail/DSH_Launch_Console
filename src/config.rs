@@ -145,21 +145,40 @@ pub fn safe_slug(s: &str) -> String {
     }
 }
 
-/// 磁盘上已经存在的实例 id 集合（`homes/` 下已有的目录名）。
+/// 磁盘上已经存在的实例 id 集合。
 ///
-/// 新建实例时要拿它来避开"已被删除、但 DSH_HOME 还留着"的 id：
-/// 删实例不删数据，所以 `inst2` 这个名字在实例消失后**仍然**指向一个装满
-/// profile 与凭据的目录。新实例要是复用了同一个 id，就会默默接管上一个实例的数据。
+/// 新建实例时要拿它来避开「id 已被磁盘上一份数据占着」：`inst2` 这个名字一旦
+/// 对应着某个 `<app_data>/instances/inst2/home`，新实例再复用这个 id 就会
+/// 默默接管上一个实例的 profile、插件与登录凭据。
+///
+/// 扫**两处**，少扫一处就漏：
+/// - `instances/<id>/`——0.3.1 起实例数据（DSH_HOME 与自装版本）的实际位置；
+/// - `homes/<id>/`——0.3.1 之前的旧布局。迁移会把它搬进 `instances/<id>/`，
+///   但迁移没成功（自定义 home、目录被占用、手工动过）时它仍然留在磁盘上，
+///   所以这里继续算数。
+///
+/// 注意「删实例」删的是 `instances/<id>` **整个目录**，正常删除不会留下残骸；
+/// 这里是给「删了一半」的情况兜底（删除失败、手工删了设置、从备份还原等）。
 ///
 /// 读取失败（目录不存在 / 没权限）时返回空集合——那就不避开任何 id，
 /// 退化成"只看当前实例列表"的老行为，不会比原来更差。
 pub fn existing_instance_ids() -> std::collections::HashSet<String> {
+    existing_instance_ids_in(&app_data_dir())
+}
+
+/// [`existing_instance_ids`] 的实际实现：从指定根目录扫。
+///
+/// 把根目录作为参数，是为了能拿真实临时目录做回归测试——
+/// 环境变量是全局状态，测试里能不动就不动。
+fn existing_instance_ids_in(app_data: &std::path::Path) -> std::collections::HashSet<String> {
     let mut out = std::collections::HashSet::new();
-    if let Ok(rd) = std::fs::read_dir(app_data_dir().join("homes")) {
-        for e in rd.flatten() {
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                if let Some(n) = e.file_name().to_str() {
-                    out.insert(n.to_string());
+    for sub in ["instances", "homes"] {
+        if let Ok(rd) = std::fs::read_dir(app_data.join(sub)) {
+            for e in rd.flatten() {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    if let Some(n) = e.file_name().to_str() {
+                        out.insert(n.to_string());
+                    }
                 }
             }
         }
@@ -316,5 +335,56 @@ mod tests {
     fn homes_are_per_instance_and_inside_their_own_dir() {
         assert!(instance_home_dir("jia").starts_with(instance_dir("jia")));
         assert_ne!(instance_home_dir("jia"), instance_home_dir("yi"));
+    }
+
+    /// 回归：`existing_instance_ids` 必须扫 0.3.1 的实际布局 `instances/<id>`。
+    ///
+    /// 只扫旧的 `homes/` 会漏掉这些 id，于是新建实例会复用它们、
+    /// **静默接管**上一份 `home`（profile、插件、登录凭据）和自装版本。
+    #[test]
+    fn existing_instance_ids_scans_the_instances_layout() {
+        let root = std::env::temp_dir().join(format!("dsh-instance-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for d in [
+            root.join("instances").join("inst2"),
+            root.join("instances").join("inst3"),
+            root.join("homes").join("inst7"),
+        ] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        // 文件不是实例目录，别把它当 id 认下来
+        std::fs::write(root.join("instances").join("NOTES.txt"), b"x").unwrap();
+
+        let ids = super::existing_instance_ids_in(&root);
+        assert!(
+            ids.contains("inst2") && ids.contains("inst3"),
+            "instances/ 下的遗留目录必须算数（否则新实例会复用 id、接管其数据）: {:?}",
+            ids
+        );
+        assert!(
+            ids.contains("inst7"),
+            "旧布局 homes/ 仍要算数（迁移没成功时它就留在那儿）: {:?}",
+            ids
+        );
+        assert!(!ids.contains("NOTES.txt"), "文件不是实例目录: {:?}", ids);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 同一个回归，但走 `DSH_LAUNCH_CONSOLE_DATA` → `app_data_dir()` 那条真实路径。
+    /// 只设这一个变量：`app_data_dir()` 是它唯一的读者。
+    #[test]
+    fn existing_instance_ids_honors_the_data_dir_override() {
+        let root = std::env::temp_dir().join(format!("dsh-appdata-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("instances").join("inst5")).unwrap();
+        std::env::set_var("DSH_LAUNCH_CONSOLE_DATA", &root);
+        let ids = super::existing_instance_ids();
+        std::env::remove_var("DSH_LAUNCH_CONSOLE_DATA");
+        assert!(
+            ids.contains("inst5"),
+            "覆盖数据目录后仍要扫到 instances/ 下的 id: {:?}",
+            ids
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

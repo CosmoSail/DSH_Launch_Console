@@ -376,7 +376,8 @@ impl App {
     fn add_instance(&mut self) {
         let name = trf!("实例 {}", self.insts.len() + 1);
         let settings = self.settings.clone();
-        // id 要同时避开：① 当前实例列表 ② 磁盘上遗留的 homes/<id>（删实例不删数据）
+        // id 要同时避开：① 当前实例列表 ② 磁盘上遗留的数据目录
+        // （instances/<id> 与旧的 homes/<id>，见 config::existing_instance_ids）
         let taken = config::existing_instance_ids();
         let used_ids: Vec<String> =
             self.insts.iter().map(|i| i.inst.cfg.id.clone()).collect();
