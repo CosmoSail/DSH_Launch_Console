@@ -982,6 +982,7 @@ impl App {
             return;
         }
         self.installing = Some(version.clone());
+        let first_install = global_version(self.installed.global.as_deref()).is_none();
         let v = version.clone();
         self.tasks.spawn(ctx, move || {
             let mut lines: Vec<String> = Vec::new();
@@ -993,7 +994,10 @@ impl App {
                     trf!("全局安装已是 {}", v),
                     Ok(trf!("{}\n\n已执行: npm i -g {}", text, spec)),
                 ),
-                Err(e) => TaskResult::Op(trf!("切换 {} 失败", v), Err(format!("{}\n{}", text, e))),
+                Err(e) => TaskResult::Op(
+                    if first_install { trf!("安装 {} 失败", v) } else { trf!("切换 {} 失败", v) },
+                    Err(format!("{}\n{}", text, e)),
+                ),
             }
         });
     }
@@ -2550,6 +2554,13 @@ impl App {
     /// 一行"当前用的是哪一份"。两个页面共用。
     fn versions_current_card(&mut self, ui: &mut egui::Ui, idx: usize, picked_global: bool) {
         let global_ver = self.installed.global.clone();
+        if picked_global && global_version(global_ver.as_deref()).is_none() {
+            card(ui, |ui| {
+                ui.label(egui::RichText::new(tr!("还没检测到全局安装。可以在下面选一个版本点「安装」，或手动执行 npm i -g @deepseek-ai/dsh。"))
+                    .size(FS_AUX).color(theme::warn()));
+            });
+            return;
+        }
         let name = self
             .insts
             .get(idx)
@@ -2590,29 +2601,11 @@ impl App {
 
     /// 全局实例的版本页：**只管全局安装那一份**。
     fn versions_page_global(&mut self, ui: &mut egui::Ui) {
+        let current = self.installed.global.clone();
+        let current = global_version(current.as_deref());
+        let first_install = current.is_none();
         self.versions_current_card(ui, self.sel(), true);
-        ui.add_space(GAP_M);
-
-        // 全局安装现状
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(tr!("全局安装")).size(FS_BODY).color(theme::dim()));
-                ui.add_space(GAP_S);
-                let cur = self.installed.global.clone().unwrap_or_else(|| tr!("（未检测到）").to_string());
-                let col = if self.installed.global.is_some() { theme::ok() } else { theme::warn() };
-                ui.label(egui::RichText::new(cur).size(FS_BODY).strong().color(col));
-            });
-            if self.installed.global.is_none() {
-                ui.add_space(GAP_XS);
-                ui.label(
-                    egui::RichText::new(
-                        tr!("还没检测到全局安装。可以在下面选一个版本点「切换」，或手动执行 npm i -g @deepseek-ai/dsh。"),
-                    )
-                    .size(FS_AUX)
-                    .color(theme::warn()),
-                );
-            }
-            if self.insts.iter().any(|i| i.inst.proc.is_some()) {
+        if !first_install && self.insts.iter().any(|i| i.inst.proc.is_some()) {
                 ui.add_space(GAP_XS);
                 ui.label(
                     egui::RichText::new(
@@ -2621,13 +2614,12 @@ impl App {
                     .size(FS_AUX)
                     .color(theme::warn()),
                 );
-            }
-        });
+        }
 
         ui.add_space(GAP_M);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
-                egui::RichText::new(tr!("切换到哪个全局版本"))
+                egui::RichText::new(if first_install { tr!("选择要安装的全局版本") } else { tr!("切换到哪个全局版本") })
                     .size(FS_BODY)
                     .strong()
                     .color(theme::text()),
@@ -2636,7 +2628,7 @@ impl App {
                 ui.add_space(GAP_S);
                 ui.spinner();
                 ui.label(
-                    egui::RichText::new(trf!("正在把全局安装切换为 {} …", t))
+                    egui::RichText::new(if first_install { trf!("正在安装 {}…", t) } else { trf!("正在把全局安装切换为 {} …", t) })
                         .size(FS_AUX)
                         .color(theme::warn()),
                 );
@@ -2653,7 +2645,6 @@ impl App {
         });
         ui.add_space(GAP_S);
 
-        let current = self.installed.global.clone();
         let latest = self.versions.latest.clone();
         let list = self.versions.versions.clone();
         // 全局安装正在被哪些实例使用（切换前让他知道会影响谁）
@@ -2665,27 +2656,16 @@ impl App {
             .collect();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for v in list.iter() {
-                let active = current.as_deref() == Some(v.version.as_str());
-                // 在当前版本上给「卸载」（原来这里是「重新装」——那和「切换」是同一个动作，
-                // 白花一两分钟还可能因为文件被占用失败，没有意义）；
-                // 其它版本给「切换」。
-                let (primary, secondary) = if active {
-                    (
-                        None,
+                let primary = global_version_action(current, &v.version, &users);
+                let active = primary.is_none();
+                let secondary = if active {
                         Some((
                             tr!("卸载").to_string(),
                             tr!("卸载全局安装：卸载后全局实例、命令行 dsh 与自检都没得跑，直到重新装一个")
                                 .to_string(),
-                        )),
-                    )
+                        ))
                 } else {
-                    (
-                        Some((
-                            tr!("切换").to_string(),
-                            trf!("把全局安装换成 {}（{} 会跟着变）", v.version, users.join("、")),
-                        )),
-                        None,
-                    )
+                    None
                 };
                 match version_row(
                     ui,
@@ -3486,6 +3466,19 @@ enum VersionRowAct {
     Secondary,
 }
 
+fn global_version(current: Option<&str>) -> Option<&str> {
+    current.map(str::trim).filter(|v| !v.is_empty())
+}
+
+// 当前行无主操作，仅保留原有的卸载确认流程。
+fn global_version_action(current: Option<&str>, target: &str, users: &[String]) -> Option<(String, String)> {
+    match global_version(current) {
+        None => Some((tr!("安装").into(), trf!("全局安装 DSH {}", target))),
+        Some(v) if v == target => None,
+        Some(_) => Some((tr!("切换").into(), trf!("把全局安装换成 {}（{} 会跟着变）", target, users.join("、")))),
+    }
+}
+
 fn fmt_dur(secs: u64) -> String {
     let h = secs / 3600;
     let m = (secs % 3600) / 60;
@@ -3502,6 +3495,23 @@ fn fmt_dur(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_version_actions_follow_install_state() {
+        let _guard = i18n::TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = if i18n::is_en() { Lang::En } else { Lang::Zh };
+        for (lang, install, switch) in [(Lang::Zh, "安装", "切换"), (Lang::En, "Install", "Switch")] {
+            i18n::set(lang);
+            for current in [None, Some(""), Some("  ")] {
+                let (label, hint) = global_version_action(current, "1.2.3", &[]).unwrap();
+                assert_eq!(label, install);
+                assert!(hint.contains("1.2.3"));
+            }
+            assert_eq!(global_version_action(Some("1.0.0"), "1.2.3", &[]).unwrap().0, switch);
+            assert!(global_version_action(Some("1.2.3"), "1.2.3", &[]).is_none());
+        }
+        i18n::set(previous);
+    }
 
     /// 界面上显示的必须是**具体版本号**，不是"全局安装"四个字——
     /// 用户要的是"我跑的是哪一版"，而不是"这份从哪儿来"。
