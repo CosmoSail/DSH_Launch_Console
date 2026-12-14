@@ -125,8 +125,8 @@ pub fn is_safe_version(v: &str) -> bool {
 
 /// 每个实例一份独立的 DSH 主目录：`<app_data>/instances/<实例 id>/home`。
 ///
-/// 多个实例要真的互不干扰，profile 与插件就不能共用一份
-/// （`<DSH_HOME>/profiles/<name>` 会被同时读写的插件管理命令打架）。
+/// 多个实例要真的互不干扰，profile 与数据目录就不能共用一份
+/// （`<DSH_HOME>/profiles/<name>` 会被两边同时读写，互相打架）。
 pub fn instance_home_dir(id: &str) -> PathBuf {
     instance_dir(id).join("home")
 }
@@ -149,7 +149,7 @@ pub fn safe_slug(s: &str) -> String {
 ///
 /// 新建实例时要拿它来避开「id 已被磁盘上一份数据占着」：`inst2` 这个名字一旦
 /// 对应着某个 `<app_data>/instances/inst2/home`，新实例再复用这个 id 就会
-/// 默默接管上一个实例的 profile、插件与登录凭据。
+/// 默默接管上一个实例的 profile、数据与登录凭据。
 ///
 /// 扫**两处**，少扫一处就漏：
 /// - `instances/<id>/`——0.3.1 起实例数据（DSH_HOME 与自装版本）的实际位置；
@@ -209,7 +209,67 @@ pub fn settings_file() -> PathBuf {
     data_dir().join("DSH-Launch-Console-settings.json")
 }
 
-/// DSH 用户主目录（profile / 插件都在这里）。
+/// 控制通道描述文件：GUI 启动时写入 `{port, token, pid}`，退出时删除。
+pub fn ctl_file() -> PathBuf {
+    data_dir().join("DSH-Launch-Console-ctl.json")
+}
+
+/// CLI 输出兜底文件：拿不到控制台时，把结果 JSON 写到这里。
+pub fn last_cli_file() -> PathBuf {
+    data_dir().join("DSH-Launch-Console-last-cli.json")
+}
+
+/// 单实例互斥体的名字（可用环境变量覆盖，便于并存测试实例）。
+pub fn mutex_name() -> String {
+    env_nonempty("DSH_LAUNCH_CONSOLE_MUTEX")
+        .unwrap_or_else(|| "DSH_Launch_Console_SingleInstance_Mutex".to_string())
+}
+
+/// 当前启动器 exe 的完整路径（注入给 DSH 的 `DSH_LAUNCH_CONSOLE_BIN`）。
+pub fn launcher_bin() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("DSH_Launch_Console.exe"))
+}
+
+/// 启动器是否正在运行（复用单实例互斥体）。
+///
+/// 只探测、不持有：Windows 上 CreateMutexW 后立即 CloseHandle；
+/// Unix 上 flock 成功后立刻释放。
+pub fn launcher_running() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let wide: Vec<u16> =
+            mutex_name().encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 1, wide.as_ptr());
+            if h.is_null() {
+                return false;
+            }
+            let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+            CloseHandle(h);
+            exists
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let path = data_dir().join(format!("{}.lock", mutex_name()));
+        let Ok(file) = std::fs::OpenOptions::new().create(true).write(true).open(&path) else {
+            return false;
+        };
+        let ok = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+        if ok {
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+            return false;
+        }
+        true
+    }
+}
+
+/// DSH 用户主目录（profile 与数据都在这里）。
 pub fn dsh_home() -> PathBuf {
     if let Some(v) = env_nonempty("DSH_HOME") {
         return PathBuf::from(v);
@@ -243,7 +303,7 @@ pub const DSH_PACKAGE: &str = "@deepseek-ai/dsh";
 /// DeepSeek Harness 的源码仓库（界面上「源码仓库」按钮用）。
 pub const DSH_REPO: &str = "https://github.com/deepseek-ai/deepseek-harness";
 
-/// DSH 的 profile 名（插件装入哪个 profile）。
+/// DSH 的 profile 名（DSH 的数据按它分目录）。
 pub const DEFAULT_PROFILE: &str = "web";
 
 /// 从 DSH 地址解出 host / port。
@@ -258,15 +318,15 @@ pub fn url_host_port(url: &str) -> (String, u16) {
 
 /// 统一的 HTTP 客户端：**必须带超时**。
 ///
-/// 插件市场那个接口有 4 MB 上下、实测要十几秒，而网络一旦卡住，没有超时的
-/// 请求会让后台线程永远挂着——界面上就是一直转圈、既不报错也不能重试。
+/// 后台请求（查 npm 最新版本等）一旦网络卡住，没有超时的请求会让后台线程
+/// 永远挂着——界面上就是一直转圈、既不报错也不能重试。
 pub fn http_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .user_agent("DSH-Launch-Console")
             // 连不上就别耗着
             .timeout_connect(Some(std::time::Duration::from_secs(10)))
-            // 含读取响应体的总时限：给足市场那 4 MB 的余量
+            // 含读取响应体的总时限：npm registry 的响应可能较大，留足余量
             .timeout_global(Some(std::time::Duration::from_secs(60)))
             .build(),
     )
@@ -340,7 +400,7 @@ mod tests {
     /// 回归：`existing_instance_ids` 必须扫 0.3.1 的实际布局 `instances/<id>`。
     ///
     /// 只扫旧的 `homes/` 会漏掉这些 id，于是新建实例会复用它们、
-    /// **静默接管**上一份 `home`（profile、插件、登录凭据）和自装版本。
+    /// **静默接管**上一份 `home`（profile、数据、登录凭据）和自装版本。
     #[test]
     fn existing_instance_ids_scans_the_instances_layout() {
         let root = std::env::temp_dir().join(format!("dsh-instance-ids-{}", std::process::id()));

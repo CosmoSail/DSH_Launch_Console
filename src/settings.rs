@@ -40,7 +40,7 @@ impl Default for ThemeMode {
 
 /// 全局实例的固定 id。
 ///
-/// 侧栏里那一条**全局实例**是不可删除、也不可改版本的：它就是"用全局安装的那份
+/// 侧栏里那一条**全局实例**是不可删除、版本也是固定的：它就是"用全局安装的那份
 /// DSH、走默认安装目录（`~/.dsh`）"。所有其它实例都是它的对照——各自装各自的版本、
 /// 各有各的 DSH_HOME，与全局、以及彼此之间完全隔离。
 pub const GLOBAL_ID: &str = "global";
@@ -57,7 +57,7 @@ pub const GLOBAL_ID: &str = "global";
 /// 所以由 [`InstanceConfig::is_global`] 判定，并且每次 [`Settings::normalize_global`]
 /// 都会把这几个字段掰回去——否则手工编辑设置文件就能做出一个"名字叫全局、
 /// 实际跑别的版本"的实例，把"全局"这个词的含义搞乱。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct InstanceConfig {
     /// 稳定 id：用来定 DSH_HOME 与日志文件名，创建后不再变
     pub id: String,
@@ -73,14 +73,27 @@ pub struct InstanceConfig {
     pub profile: String,
     /// 是否给这个实例单独一份 DSH_HOME
     ///
-    /// 默认开：多个实例共用一份 profile 会被插件管理命令同时读写，互相打架。
-    /// 关掉则回落到全局 `~/.dsh`（想共用同一套插件时才关）。
+    /// 默认开：多个实例共用一份 profile 会被两边同时读写，互相打架。
+    /// 关掉则回落到全局 `~/.dsh`（想共用同一套数据时才关）。
     /// 全局实例固定为 `false`——它用的就是默认安装目录。
     #[serde(default = "default_true")]
     pub own_home: bool,
     /// 自定义 DSH_HOME（留空则按 `own_home` 自动决定）
     #[serde(default)]
     pub home: String,
+    /// 父实例 id：只记录「谁拉起的我」，不构成管理层级——
+    /// 所有实例都是同一个扁平注册表里的对等节点。
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// 临时实例：用于验证，到 TTL 或父实例停止/删除时自动清理。
+    #[serde(default)]
+    pub ephemeral: bool,
+    /// 创建时间（Unix 秒；0 表示未知，迁移来的老实例）。
+    #[serde(default)]
+    pub created_at: u64,
+    /// 临时实例的存活时长（秒；0 = 用 [`DEFAULT_TTL_SECS`]）。
+    #[serde(default)]
+    pub ttl_secs: u64,
 }
 
 fn default_true() -> bool {
@@ -142,15 +155,6 @@ pub struct Settings {
     /// 界面风格。加 default 是为了老设置文件（没有这个键）也能正常读出来
     #[serde(default)]
     pub theme: ThemeMode,
-    /// 检查到新版本时**自动更新已装插件**。
-    ///
-    /// - `false`（默认）：只自动检索最新版本，在插件页标出来，点「更新」并确认后才装
-    /// - `true`：检索到新版本直接装（每次运行最多自动跑一轮）
-    ///
-    /// 默认关：插件是用户自己挑的，静默升级不该是默认行为。加 default 同样是为了
-    /// 老设置文件能读出来。
-    #[serde(default)]
-    pub auto_update_plugins: bool,
     /// 界面语言（中文 / English）。
     ///
     /// 老设置文件没有这个键时按中文读（`Lang::default()`）；**全新安装**则跟系统
@@ -170,12 +174,21 @@ impl Default for Settings {
             close_action: CloseAction::Tray,
             auto_open_browser: true,
             theme: ThemeMode::Light,
-            auto_update_plugins: false,
             language: Lang::default(),
             instances: Vec::new(),
         }
     }
 }
+
+/// 控制面的配额：实例总数（不含全局实例）、同时运行数、嵌套深度。
+///
+/// 验证用的实例各有自己的 DSH_HOME 与版本（每个几百 MB），配额同时防
+/// 端口耗尽、磁盘吃满和 agent 递归创建把机器拖死。
+pub const MAX_INSTANCES: usize = 8;
+pub const MAX_RUNNING: usize = 4;
+pub const MAX_DEPTH: usize = 3;
+/// 临时实例的默认存活时长：30 分钟。
+pub const DEFAULT_TTL_SECS: u64 = 30 * 60;
 
 /// 递归拷贝一棵目录树（跨盘符搬不了时用它兜底）。
 fn copy_tree(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
@@ -213,6 +226,7 @@ impl Settings {
         }
         s.migrate_instances();
         s.normalize_global();
+        s.dedupe_instance_names();
         // 存储布局迁移放在最后：它要按最终确定下来的实例列表去搬文件
         s.migrate_storage_layout();
         s
@@ -320,6 +334,7 @@ impl Settings {
             // 用默认安装目录 ~/.dsh，不另开一份
             own_home: false,
             home: String::new(),
+            ..Default::default()
         }
     }
 
@@ -372,6 +387,183 @@ impl Settings {
             if i.name != fixed_name {
                 i.name = fixed_name.clone();
             }
+        }
+    }
+
+    /// 实例名规范：trim 后 1~40 个字符、不能含控制字符与换行。
+    pub fn normalize_instance_name(name: &str) -> Result<String, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(tr!("实例名不能为空").to_string());
+        }
+        if name.chars().count() > 40 {
+            return Err(tr!("实例名最长 40 个字符").to_string());
+        }
+        if name.chars().any(|c| c.is_control()) {
+            return Err(tr!("实例名不能包含控制字符或换行").to_string());
+        }
+        Ok(name.to_string())
+    }
+
+    /// 大小写不敏感地找重名；`except_id` 用于改名时排除自己。
+    pub fn name_conflict(&self, name: &str, except_id: Option<&str>) -> Option<&InstanceConfig> {
+        let name = name.trim().to_lowercase();
+        self.instances.iter().find(|i| {
+            Some(i.id.as_str()) != except_id && i.name.trim().to_lowercase() == name
+        })
+    }
+
+    /// 校验一个实例名能不能用；返回 trim 后的名字。
+    pub fn validate_instance_name(
+        &self,
+        name: &str,
+        except_id: Option<&str>,
+    ) -> Result<String, String> {
+        let name = Self::normalize_instance_name(name)?;
+        if Self::is_reserved_instance_name(&name) {
+            return Err(tr!(
+                "实例名不能使用 global 或 instN 形式（会与实例 id 混淆）"
+            )
+            .to_string());
+        }
+        if let Some(other) = self.name_conflict(&name, except_id) {
+            return Err(format!(
+                "{}（与实例「{}」重名）",
+                tr!("实例名已被占用"),
+                other.name
+            ));
+        }
+        Ok(name)
+    }
+
+    /// 这个名字是否与「实例 id 形态」冲突（`global` / `instN`）。
+    pub fn is_reserved_instance_name(name: &str) -> bool {
+        let lower = name.trim().to_lowercase();
+        if lower == GLOBAL_ID {
+            return true;
+        }
+        lower
+            .strip_prefix("inst")
+            .map(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(false)
+    }
+
+    /// 按 id 或**唯一名字**（大小写不敏感）定位实例。
+    pub fn find_instance(&self, key: &str) -> Option<&InstanceConfig> {
+        let key = key.trim();
+        if let Some(i) = self.instances.iter().find(|i| i.id == key) {
+            return Some(i);
+        }
+        let lower = key.to_lowercase();
+        self.instances
+            .iter()
+            .find(|i| i.name.trim().to_lowercase() == lower)
+    }
+
+    /// 实例的嵌套深度：全局/无 parent = 0。
+    pub fn depth_of(&self, id: &str) -> usize {
+        let mut depth = 0usize;
+        let mut cur = id.to_string();
+        let mut guard = 0;
+        while let Some(inst) = self.instances.iter().find(|i| i.id == cur) {
+            let Some(parent) = inst.parent_id.as_deref() else { break };
+            depth += 1;
+            guard += 1;
+            if guard > 16 {
+                break; // 配置被手工改坏（环）时不死循环
+            }
+            cur = parent.to_string();
+        }
+        depth
+    }
+
+    /// 直接子实例 id（按注册表顺序）。
+    pub fn children_of(&self, id: &str) -> Vec<String> {
+        self.instances
+            .iter()
+            .filter(|i| i.parent_id.as_deref() == Some(id))
+            .map(|i| i.id.clone())
+            .collect()
+    }
+
+    /// `child` 是不是 `ancestor` 的后代（用于 CLI 的删除权限）。
+    pub fn is_descendant_of(&self, child: &str, ancestor: &str) -> bool {
+        let mut cur = child.to_string();
+        let mut guard = 0;
+        loop {
+            let Some(inst) = self.instances.iter().find(|i| i.id == cur) else {
+                return false;
+            };
+            let Some(parent) = inst.parent_id.as_deref() else {
+                return false;
+            };
+            if parent == ancestor {
+                return true;
+            }
+            guard += 1;
+            if guard > 16 {
+                return false;
+            }
+            cur = parent.to_string();
+        }
+    }
+
+    /// 端口校验：范围 1024~65535，且不能被别的实例占用。
+    pub fn validate_port(&self, port: u16, except_id: Option<&str>) -> Result<u16, String> {
+        if port < 1024 {
+            return Err(tr!("端口必须 >= 1024").to_string());
+        }
+        if let Some(other) = self
+            .instances
+            .iter()
+            .find(|i| i.port == port && Some(i.id.as_str()) != except_id)
+        {
+            return Err(format!(
+                "{}（实例「{}」已用 {}）",
+                tr!("端口已被占用"),
+                other.name,
+                port
+            ));
+        }
+        Ok(port)
+    }
+
+    /// 加载时保证实例名唯一：重复的按顺序加「 (2)」「 (3)」后缀并记日志。
+    ///
+    /// 旧配置里可能已经有重名（0.4.0 之前没有唯一性约束）。这里只改名字、
+    /// 不动 id 与其它字段，保证数据目录不被重建。
+    pub fn dedupe_instance_names(&mut self) {
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // 全局实例先占住名字，别的实例不能占用
+        for inst in self.instances.iter_mut().filter(|i| i.is_global()) {
+            let name = if inst.name.trim().is_empty() {
+                tr!("全局实例").to_string()
+            } else {
+                inst.name.trim().to_string()
+            };
+            inst.name = name.clone();
+            used.insert(name.to_lowercase());
+        }
+        for inst in self.instances.iter_mut().filter(|i| !i.is_global()) {
+            let base = if inst.name.trim().is_empty() {
+                inst.id.clone()
+            } else {
+                inst.name.trim().to_string()
+            };
+            let mut candidate = base.clone();
+            let mut n = 2;
+            while used.contains(&candidate.to_lowercase()) {
+                candidate = format!("{} ({})", base, n);
+                n += 1;
+            }
+            if candidate != inst.name {
+                config::log(&format!(
+                    "instance name dedupe: {} -> {}",
+                    inst.name, candidate
+                ));
+                inst.name = candidate;
+            }
+            used.insert(inst.name.to_lowercase());
         }
     }
 
@@ -447,19 +639,34 @@ impl Settings {
             profile: self.profile.clone(),
             own_home: true,
             home: String::new(),
+            ..Default::default()
         }
     }
 
     /// 保存设置。不新建目录（数据目录恒存在），写失败就算了——
     /// 设置丢了只影响下次启动的默认值，不该拖垮界面。
-    pub fn save(&self) {
-        if let Ok(txt) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(config::settings_file(), txt);
-        }
+    pub fn save(&self) -> std::io::Result<()> {
+        let txt = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        std::fs::write(config::settings_file(), txt)
     }
 
     pub fn host_port(&self) -> (String, u16) {
         config::url_host_port(&self.url)
+    }
+
+    /// 把顶层 `url` / `profile` 镜像回**全局实例**的端口与 profile。
+    ///
+    /// 顶层这两个字段是历史入口（自检、托盘、旧逻辑还读它们），GUI 的
+    /// `persist_instances` 又会用第一个实例回写它们；两边必须保持一致，
+    /// 否则 CLI 改完 url/profile 会在下一次 GUI 持久化时被覆盖回去。
+    pub fn sync_global_instance_mirror(&mut self) {
+        let (_, port) = self.host_port();
+        let profile = self.profile.trim().to_string();
+        if let Some(g) = self.instances.iter_mut().find(|i| i.is_global()) {
+            g.port = port;
+            g.profile = profile;
+        }
     }
 }
 
@@ -513,6 +720,7 @@ mod tests {
             profile: "web".into(),
             own_home: true,
             home: String::new(),
+            ..Default::default()
         }];
         s2.migrate_instances();
         assert_eq!(s2.instances.len(), 2);
@@ -533,6 +741,7 @@ mod tests {
             profile: "web".into(),
             own_home: true,
             home: r"D:\somewhere-else".into(),
+            ..Default::default()
         }];
         s.normalize_global();
         let g = &s.instances[0];
@@ -557,6 +766,7 @@ mod tests {
                 profile: "tui".into(),
                 own_home: true,
                 home: String::new(),
+                ..Default::default()
             },
         ];
         s.normalize_global();
@@ -579,6 +789,7 @@ mod tests {
             profile: "web".into(),
             own_home: false,
             home: String::new(),
+            ..Default::default()
         }];
         s.migrate_instances();
         assert_eq!(s.instances.len(), 1, "不能变成两条");
@@ -624,7 +835,7 @@ mod tests {
     }
 
     /// 新建实例必须避开**磁盘上已存在数据**的 id，否则会直接接管那份
-    /// profile、插件与登录凭据。
+    /// profile、数据与登录凭据。
     ///
     /// 正常删除不会留残骸——删实例删的是 `instances/<id>` 整个目录
     /// （[`crate::config::remove_instance_dir`]）。这里模拟的是「删了一半」：
@@ -665,6 +876,7 @@ mod tests {
             profile: "web".into(),
             own_home: true,
             home: String::new(),
+            ..Default::default()
         };
         // 独立 home：按 id 派生，且**必须落在该实例自己的目录下**——
         // 这样删实例时一次目录删除就能连 home 一起清掉
@@ -689,8 +901,78 @@ mod tests {
             profile: String::new(),
             own_home: false,
             home: String::new(),
+            ..Default::default()
         };
         assert_eq!(i.url("127.0.0.1"), "http://127.0.0.1:3199");
         assert_eq!(i.profile_or_default(), config::DEFAULT_PROFILE);
+    }
+
+    fn inst(id: &str, name: &str, port: u16) -> InstanceConfig {
+        InstanceConfig {
+            id: id.into(),
+            name: name.into(),
+            port,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dedupe_names_case_insensitive_and_global_reserved() {
+        let mut s = Settings::default();
+        s.instances = vec![
+            Settings::global_instance(3080, "web"),
+            inst("inst2", "Verify", 3081),
+            inst("inst3", "verify", 3082),
+            inst("inst4", "全局实例", 3083),
+        ];
+        s.dedupe_instance_names();
+        assert_eq!(s.instances[1].name, "Verify");
+        assert_eq!(s.instances[2].name, "verify (2)", "大小写不敏感去重");
+        assert!(
+            !s.instances[3].name.eq_ignore_ascii_case("全局实例"),
+            "全局实例的名字保留给全局实例"
+        );
+    }
+
+    #[test]
+    fn instance_name_is_unique_and_validated() {
+        let mut s = Settings::default();
+        s.instances = vec![Settings::global_instance(3080, "web"), inst("inst2", "Verify", 3081)];
+        assert!(s.validate_instance_name("VERIFY", None).is_err());
+        assert!(s.validate_instance_name("verify", Some("inst2")).is_ok());
+        assert!(s.validate_instance_name("   ", None).is_err());
+        assert!(s
+            .validate_instance_name(&"x".repeat(41), None)
+            .is_err());
+        assert!(s.validate_instance_name("bad\nname", None).is_err());
+    }
+
+    #[test]
+    fn depth_and_descendants_follow_parent_links() {
+        let mut s = Settings::default();
+        let mut a = inst("inst2", "a", 3081);
+        let mut b = inst("inst3", "b", 3082);
+        let c = inst("inst4", "c", 3083);
+        a.parent_id = None;
+        b.parent_id = Some("inst2".into());
+        let mut c = c;
+        c.parent_id = Some("inst3".into());
+        s.instances = vec![Settings::global_instance(3080, "web"), a, b, c];
+        assert_eq!(s.depth_of("inst2"), 0);
+        assert_eq!(s.depth_of("inst4"), 2);
+        assert!(s.is_descendant_of("inst4", "inst2"));
+        assert!(!s.is_descendant_of("inst2", "inst4"));
+        assert_eq!(s.children_of("inst2"), vec!["inst3"]);
+    }
+
+    #[test]
+    fn url_profile_mirror_into_global_instance() {
+        let mut s = Settings::default();
+        s.instances = vec![Settings::global_instance(3080, "web")];
+        s.url = "http://127.0.0.1:3999".into();
+        s.profile = "tui".into();
+        s.sync_global_instance_mirror();
+        assert_eq!(s.instances[0].port, 3999);
+        assert_eq!(s.instances[0].profile, "tui");
     }
 }

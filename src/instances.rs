@@ -20,7 +20,7 @@
 //! - **每个实例一份日志**。`latest_token` 的语义是"从某个偏移之后找 token"，
 //!   几个实例写同一个文件就会互相抓到对方的 token（拿别人的 token 去开自己的
 //!   界面，结果是 401）。
-//! - **每个实例一份 DSH_HOME**（默认开）。共用一份的话，插件管理命令会同时读写
+//! - **每个实例一份 DSH_HOME**（默认开）。共用一份的话，两边会同时读写
 //!   同一个 `profiles/<name>`，两个实例打架。
 //! - **只结束自己拉起的那棵树**。外部自己起的 DSH 依然不碰（[`Instance::stoppable`]），
 //!   这是从 0.1.0 就有的护栏，多实例下更要注意别杀错。
@@ -32,7 +32,7 @@ use crate::dsh::DshInstance;
 use crate::settings::InstanceConfig;
 use crate::{tr, trf};
 
-/// 启动超时：DSH 要挂载整棵 cordis 插件树，机器忙时明显变慢
+/// 启动超时：DSH 要挂载整棵 cordis 树，机器忙时明显变慢
 /// （`tests/test-startup-timing.ps1` 实测波动 2.3s ~ 28.4s）。
 pub const START_TIMEOUT_SECS: u64 = 180;
 
@@ -65,6 +65,8 @@ pub struct Instance {
     /// 这次安装完成后，要不要顺便把这个实例切到该版本
     /// （在实例控制台里点「装到自管目录」= 我要它跑这个版本，装完就该切过去）
     pub use_after_install: bool,
+    /// 本次启动是否抑制自动开浏览器（CLI `instance start --no-browser` 用）
+    pub suppress_auto_browser: bool,
 }
 
 impl Instance {
@@ -78,6 +80,7 @@ impl Instance {
             running_since: None,
             installing: None,
             use_after_install: false,
+            suppress_auto_browser: false,
         }
     }
 
@@ -246,6 +249,7 @@ mod tests {
             profile: "web".to_string(),
             own_home: true,
             home: String::new(),
+            ..Default::default()
         }
     }
 

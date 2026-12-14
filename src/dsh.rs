@@ -399,7 +399,7 @@ pub fn resolve_entry_for(instance: &str, version: Option<&str>) -> Result<DshEnt
         }
     }
     Err(trf!(
-        "这个实例没装 {ver}。\n请在「版本」页把它装给这个实例，或改选一个已装的版本。"
+        "这个实例没装 {}。\n请在「版本」页把它装给这个实例，或改选一个已装的版本。", ver
     ))
 }
 
@@ -415,7 +415,7 @@ pub fn global_version() -> Result<Option<String>, String> {
 
 /// 全局 dsh 包目录（`…/node_modules/@deepseek-ai/dsh`）。
 ///
-/// 插件页用它区分"DSH 安装自带、随 profile 选择加载"的平台层与用户自己装的插件。
+/// 读它的 package.json 拿版本号（[`global_version`]）。
 /// 先按全局安装根找（不依赖 node 是否存在），找不到再从解析出的入口往上退。
 pub fn dsh_package_dir() -> Option<PathBuf> {
     let parts: Vec<&str> = config::DSH_PACKAGE.split('/').collect();
@@ -443,36 +443,6 @@ pub fn dsh_package_dir() -> Option<PathBuf> {
     None
 }
 
-/// 执行 dsh CLI 子命令（如 `plugin`）的方式：程序 + 前置参数。
-///
-/// 优先走解析出来的入口（`node <bin.js> plugin …`）而不是 PATH 上的
-/// `dsh.cmd` shim：shim 是批处理、要经 cmd.exe 中转；走入口能保证用的就是
-/// 启动服务的那一份（同一个全局安装）。两者都解析不到时才退回 shim。
-///
-/// [`cli_runner_for`] 的按实例版本：指定实例用哪个版本、哪个实例的目录。
-///
-/// 一定要与跑服务的版本一致：插件装到了 A 版本的 profile、服务却由 B 版本加载，
-/// 就会出现"装了不生效"。
-pub fn cli_runner_for(
-    instance: &str,
-    version: Option<&str>,
-) -> Result<(PathBuf, Vec<String>), String> {
-    if let Ok(e) = resolve_entry_for(instance, version) {
-        return Ok((e.node, vec![e.entry.to_string_lossy().into_owned()]));
-    }
-    // 指定了版本却拿不到那份入口 → 不要偷偷退回全局 shim（那是另一个版本）
-    if version.map(|v| !v.trim().is_empty()).unwrap_or(false) {
-        return Err(trf!(
-            "找不到该版本的 dsh 入口。请先在「版本」页把 {} 装给这个实例。",
-            version.unwrap_or("")
-        ));
-    }
-    if let Some(shim) = which("dsh") {
-        return Ok((shim, Vec::new()));
-    }
-    Err(tr!("未找到 dsh。请在「版本」页安装一个 DSH 版本（全局安装 @deepseek-ai/dsh）。")
-        .to_string())
-}
 
 /// 全局 npm 安装根目录候选。
 pub fn global_roots() -> Vec<PathBuf> {
@@ -516,8 +486,8 @@ pub fn global_roots() -> Vec<PathBuf> {
 ///
 /// 命令：`node <entry> <profile> --host <host> --port <port> --no-open`
 /// - 输出重定向到这个实例自己的服务日志（token 会打印在里面）
-/// - `home` 同时作为工作目录与 `DSH_HOME`：多实例各用一份 profile / 插件，
-///   互不干扰（共用一份的话，插件管理命令会同时读写同一个 profiles 目录）
+/// - `home` 同时作为工作目录与 `DSH_HOME`：多实例各用一份 profile / 数据，
+///   互不干扰（共用一份的话，两边会同时读写同一个 profiles 目录）
 /// - Windows: CREATE_NO_WINDOW + 命名作业对象；Unix: 自成进程组
 pub fn spawn_in(
     entry: &DshEntry,
@@ -526,6 +496,7 @@ pub fn spawn_in(
     profile: &str,
     home: &Path,
     log_path: &Path,
+    instance_id: Option<&str>,
 ) -> Result<DshInstance, String> {
     if let Some(dir) = log_path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -579,6 +550,14 @@ pub fn spawn_in(
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err));
 
+    // 让实例里的 agent 知道「自己在哪个实例、可以找谁拉起同级实例」：
+    // 控制面相关的环境变量由启动器注入（技能文件里也会引用它们）。
+    if let Some(id) = instance_id {
+        cmd.env("DSH_LAUNCH_CONSOLE_INSTANCE", id)
+            .env("DSH_LAUNCH_CONSOLE_BIN", crate::config::launcher_bin())
+            .env("DSH_LAUNCH_CONSOLE_CTL", crate::config::ctl_file());
+    }
+
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     #[cfg(unix)]
@@ -612,8 +591,99 @@ pub fn spawn_in(
 ///
 /// 保留它是给 `--selftest` 用（自检只跑一个实例，走默认路径最直观）。
 pub fn spawn(entry: &DshEntry, host: &str, port: u16, profile: &str) -> Result<DshInstance, String> {
-    spawn_in(entry, host, port, profile, &config::dsh_home(), &config::server_log())
+    spawn_in(entry, host, port, profile, &config::dsh_home(), &config::server_log(), None)
 }
+
+// ---------------------------------------------------------------- 启动器技能
+
+/// 给这个 DSH_HOME 幂等安装「启动器控制」技能。
+///
+/// DSH 会扫描 `<DSH_HOME>/skills/`（带 watcher），所以实例里的 agent 新建会话后
+/// 就能发现它——从而知道「可以调用启动器拉起同级实例做修改验证」。
+/// 写失败只返回错误，调用方记日志即可，绝不影响启动。
+pub fn install_launcher_skill(home: &Path) -> Result<(), String> {
+    let dir = home.join("skills").join("dsh-launcher-control");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| trf!("创建技能目录失败 {}: {}", dir.display(), e))?;
+    let path = dir.join("SKILL.md");
+    let content = format!(
+        "<!-- dsh-launch-console-skill v{} -->\n{}",
+        env!("CARGO_PKG_VERSION"),
+        LAUNCHER_SKILL_BODY
+    );
+    let same = std::fs::read_to_string(&path)
+        .map(|old| old == content)
+        .unwrap_or(false);
+    if !same {
+        std::fs::write(&path, &content)
+            .map_err(|e| trf!("写入技能文件失败 {}: {}", path.display(), e))?;
+        config::log(&format!("installed launcher control skill: {}", path.display()));
+    }
+    Ok(())
+}
+
+const LAUNCHER_SKILL_BODY: &str = r#"---
+name: dsh-launcher-control
+description: 你运行在一个由 DSH Launch Console 管理的 DSH 实例里；需要验证改动、拉起同级实例做对比时使用本技能。
+---
+
+# 通过启动器管理 DSH 实例
+
+你所在的 DSH 实例由 **DSH Launch Console** 拉起。启动器是唯一控制面，
+所有实例在同一个扁平注册表里；`parent_id` 只记录"谁拉起的我"，不构成层级。
+
+## 环境变量（启动器已注入）
+
+- `DSH_LAUNCH_CONSOLE_BIN`：启动器 exe 的完整路径
+- `DSH_LAUNCH_CONSOLE_CTL`：控制通道描述文件（`%TEMP%\DSH-Launch-Console-ctl.json`）
+- `DSH_LAUNCH_CONSOLE_INSTANCE`：你当前所在实例的 id
+
+## 常用命令（PowerShell）
+
+**注意**：启动器是 GUI 子系统程序，PowerShell 直接 `& $env:DSH_LAUNCH_CONSOLE_BIN ...`
+不会等待、拿不到退出码，输出也可能丢。Windows 下用 `cmd /c` 包一层：
+
+```powershell
+$bin = $env:DSH_LAUNCH_CONSOLE_BIN
+
+# 看状态 / 实例树
+cmd /c "`"$bin`" status --json"
+cmd /c "`"$bin`" instance list --tree --json"
+
+# 拉一个临时同级实例做验证：空版本 = 用全局安装，不必先装几百 MB 的版本
+cmd /c "`"$bin`" instance create --name verify-1 --dsh-version "" --ephemeral --json"
+cmd /c "`"$bin`" instance start verify-1 --no-browser --json"
+
+# 验证完自己删掉
+cmd /c "`"$bin`" instance delete verify-1 --force --json"
+```
+
+也可以用 `Start-Process -Wait -PassThru -NoNewWindow -RedirectStandardOutput <文件>` 拿输出与退出码。
+Unix 下直接 `& "$DSH_LAUNCH_CONSOLE_BIN" ...` 即可（普通 CLI 进程，会等待）。
+
+## 返回格式与退出码
+
+加 `--json` 时输出单个 JSON 对象：
+
+```json
+{"ok":true,"data":{...}}
+{"ok":false,"error":{"code":4,"message":"..."}}
+```
+
+退出码：0 成功 / 2 用法错 / 3 找不到实例 / 4 校验或冲突 /
+5 启动器未运行 / 6 超时。
+
+## 安全规则（必须遵守）
+
+- 只能修改/删除**自己创建的后代**实例；不能改/删自己、祖先或无关实例。
+  这是防误操作，不是安全边界（同一用户可改环境变量）。
+- 全局实例永远不能删除，名字 / 版本 / 主目录也不能改。
+- 删除正在运行的实例必须加 `--force`；有子实例时必须加 `--recursive`。
+- 删除只删启动器自管目录；自定义 `home` 不会被删（JSON 里有 `custom_home_kept`）。
+- 验证用的实例优先用 `--ephemeral`（默认 30 分钟 TTL），完成后主动删除。
+- 不要用 `--keep-data` 留垃圾；不要修改用户的其它实例。
+- 实例名全局唯一（大小写不敏感），不要与已有实例重名。
+"#;
 
 // ---------------------------------------------------------------- token
 

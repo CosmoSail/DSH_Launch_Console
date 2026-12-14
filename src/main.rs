@@ -1,7 +1,7 @@
 // dsh-launch-console — DSH Launch Console
 //
 // 纯启动器：用原生 GUI（egui，不依赖 WebView）管理 DeepSeek Harness 的
-// 启动 / 关闭 / 版本 / 插件，DSH 的 Web UI 交给系统默认浏览器承载。
+// 启动 / 关闭 / 版本，DSH 的 Web UI 交给系统默认浏览器承载。
 //
 // 平台差异（同一套源码）：
 //  - Windows: CREATE_NO_WINDOW 隐藏终端 + 命名作业对象整树清理 + 系统托盘
@@ -10,11 +10,11 @@
 
 mod app;
 mod config;
+mod control;
 mod dsh;
 mod i18n;
 mod icon;
 mod instances;
-mod plugins;
 mod procs;
 mod selftest;
 mod settings;
@@ -49,11 +49,18 @@ fn main() {
         default_hook(info);
     }));
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+
     // 诊断模式：不建窗口，只验证「启动 → 就绪 → 拿 token → 整树关闭」这条链路。
     // 用独立端口/独立 DSH_HOME，绝不碰正在使用的会话。
-    if std::env::args().any(|a| a == "--selftest" || a == "--diagnose") {
+    if args.iter().any(|a| a == "--selftest" || a == "--diagnose") {
         selftest::run();
         return;
+    }
+
+    // 有子命令 → 进入 CLI 控制模式；不初始化 GUI。
+    if !args.is_empty() {
+        control::run_cli(&args);
     }
 
     // 语言要在任何界面文案出现之前定下来（设置里选过就用设置，没选过跟系统区域）

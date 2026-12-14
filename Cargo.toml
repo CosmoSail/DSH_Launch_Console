@@ -1,9 +1,9 @@
 [package]
 name = "dsh-launch-console"
-version = "0.3.1"
+version = "0.4.1"
 edition = "2021"
 license = "MIT"
-description = "DSH Launch Console: a native GUI launcher that starts DeepSeek Harness with a hidden terminal, opens its Web UI in the system browser, and manages DSH versions and plugins"
+description = "DSH Launch Console: a native GUI launcher that starts DeepSeek Harness with a hidden terminal, opens its Web UI in the system browser, and manages DSH versions"
 readme = "README.md"
 repository = "https://github.com/CosmoSail/DSH_Launch_Console"
 keywords = ["dsh", "launcher", "egui", "harness", "gui"]
@@ -21,7 +21,7 @@ eframe = { version = "0.36", default-features = false, features = [
 ] }
 egui = "0.36"
 egui_extras = "0.36"
-# 阻塞式 HTTP（版本检索 / 插件市场 / GitHub 搜索）
+# 阻塞式 HTTP（版本检索）
 ureq = { version = "3", features = ["json"] }
 # 原生文件选择框与消息框
 rfd = "0.17"

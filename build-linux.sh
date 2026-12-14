@@ -48,9 +48,10 @@ Section: utils
 Priority: optional
 Architecture: amd64
 Depends: libx11-6, libxkbcommon0, libgl1
+Recommends: fontconfig, fonts-noto-cjk
 Maintainer: DSH
 Description: DSH Launch Console
-  DeepSeek Harness 启动器: native GUI for DSH start/stop/versions/plugins; Web UI opens in the system browser.
+  DeepSeek Harness 启动器: native GUI for DSH start/stop/versions; Web UI opens in the system browser.
 EOF
 cat > "$DEBROOT/usr/share/applications/dsh-launch-console.desktop" <<EOF
 [Desktop Entry]

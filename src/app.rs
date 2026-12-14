@@ -1,26 +1,25 @@
 //! 启动器主界面。
 //!
-//! 布局：顶栏（图标 + 名称 + 全局状态）+ 左侧导航（控制台 / 版本 / 插件 / 设置）
-//! + 中央内容区。所有耗时操作（npm 检索、插件市场、启动等待）都放后台线程，
+//! 布局：顶栏（图标 + 名称 + 全局状态）+ 左侧导航（控制台 / 版本 / 设置）
+//! + 中央内容区。所有耗时操作（npm 检索、启动等待）都放后台线程，
 //! 结果经 channel 回主线程，UI 永不阻塞。
 
-use std::collections::BTreeMap;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use crate::{tr, trf};
 
 use crate::config;
+use crate::control;
 use crate::dsh;
 use crate::i18n::{self, Lang};
 use crate::icon;
 use crate::instances;
-use crate::plugins::{self, InstalledPlugin, PluginInfo, PluginOrigin, PluginRoute};
 use crate::settings::{self, CloseAction, Settings, ThemeMode};
 use crate::versions::{self, Installed, VersionList};
 use crate::webui;
 use crate::tray::{self, TrayAction};
 
-/// 实例启动超时：DSH 要挂载整棵 cordis 插件树，机器忙时明显变慢
+/// 实例启动超时：DSH 要挂载整棵 cordis 树，机器忙时明显变慢
 /// （`tests/test-startup-timing.ps1` 实测波动 2.3s ~ 28.4s，给了很大余量）。
 const INSTANCE_START_TIMEOUT_SECS: u64 = 180;
 
@@ -43,8 +42,8 @@ impl InstItem {
 
 /// 控制台里当前看哪一段。
 ///
-/// 实例的控制台把「启停 / 实例配置 / 版本管理 / 插件管理」收在一处，
-/// 用分段切换而不是拆成四个页面：这些都是**同一个实例**的属性，
+/// 实例的控制台把「启停 / 实例配置 / 版本管理」收在一处，
+/// 用分段切换而不是拆成三个页面：这些都是**同一个实例**的属性，
 /// 拆开就得反复在侧栏里跳。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -52,8 +51,6 @@ enum Section {
     Overview,
     /// 版本管理：装哪个 DSH 版本、全局安装与自管版本
     Versions,
-    /// 插件管理：市场 / GitHub / 已装列表
-    Plugins,
 }
 
 /// 右侧主区显示哪个页面。
@@ -62,21 +59,39 @@ enum Section {
 /// 所以只有两类页面。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
-    /// 启动器自己的设置：语言、风格、关闭行为、插件更新策略
+    /// 启动器自己的设置：语言、风格、关闭行为
     Launcher,
     /// 某个实例的控制台（看的是 `selected` 那个实例）
     Console,
 }
+
+// ------------------------------------------------------------------ 视觉规范
+
+/// 全 UI 只用这五档字号：说明 / 辅助 / 正文 / 标题 / 页标题。
+const FS_SMALL: f32 = 12.0;
+const FS_AUX: f32 = 13.0;
+const FS_BODY: f32 = 14.0;
+const FS_TITLE: f32 = 17.0;
+const FS_PAGE: f32 = 21.0;
+
+/// 4 的倍数栅格。
+const GAP_XS: f32 = 4.0;
+const GAP_S: f32 = 8.0;
+const GAP_M: f32 = 12.0;
+const GAP_L: f32 = 16.0;
+
+/// 按钮统一高度：主按钮 36，其余 34。
+const BTN_H: f32 = 34.0;
+const BTN_H_PRIMARY: f32 = 36.0;
+
+/// 侧栏实例项高度。
+const SIDEBAR_ITEM_H: f32 = 56.0;
 
 // ------------------------------------------------------------------ 后台任务
 
 /// 后台任务结果。
 enum TaskResult {
     Versions(Result<VersionList, String>),
-    Market(Result<Vec<PluginInfo>, String>),
-    Github(Result<Vec<PluginInfo>, String>),
-    /// 已装插件的最新版本检查：(包名 → latest, 提示)
-    PluginLatest(BTreeMap<String, String>, Vec<String>),
     /// 把某个版本装到自管目录的结果：(版本, 结果)
     VersionReady(String, Result<String, String>),
     /// 通用操作结果：(标题, 结果)
@@ -128,7 +143,7 @@ pub struct App {
     /// 所有 DSH 实例。**这就是多实例的本体**：每个实例有自己的端口、profile、
     /// DSH_HOME 与版本，各自一个进程句柄，可以同时跑。
     insts: Vec<InstItem>,
-    /// 当前选中的实例（插件页 / 版本页按它来扫描与安装）
+    /// 当前选中的实例（版本页按它来扫描与安装）
     selected: usize,
     /// 自管版本目录里已经装了哪些版本（启动时读一次，安装后刷新）
     managed_versions: Vec<String>,
@@ -163,28 +178,8 @@ pub struct App {
     /// 正在安装的版本（显示进度）
     installing: Option<String>,
 
-    /// 插件页
-    market: Vec<PluginInfo>,
-    market_loaded: bool,
-    /// 市场正在后台重取（刷新按钮点了之后转圈用）
-    market_loading: bool,
-    market_query: String,
-    market_category: String,
-    github_results: Vec<PluginInfo>,
-    github_loading: bool,
-    /// 最近一次多途径扫描的结果（已装插件 / 平台层 / 途径汇总）
-    plugin_scan: plugins::ScanReport,
-    /// 已安装插件列表实测的每行高度（点）：用来把列表固定成"一屏 4 行"
-    plugin_row_h: f32,
-    /// 后台查到的最新版本（包名 → latest）；没有的表示查不到（GitHub 装的/私有包）
-    plugin_updates: BTreeMap<String, String>,
-    /// 正在后台检查最新版本
-    update_checking: bool,
-    /// 本次运行是否已经跑过"自动更新"（避免反复重装）
-    auto_update_ran: bool,
-    /// 等用户确认的动作（更新插件）
+    /// 等用户确认的动作
     pending_confirm: Option<ConfirmAction>,
-    plugin_busy: Option<String>,
 
     /// 提示消息 (文本, 是否错误)
     toast: Option<(String, bool)>,
@@ -193,10 +188,17 @@ pub struct App {
 
     /// 托盘是否可用
     tray_ok: bool,
+    cjk_available: bool,
     /// 窗口当前是否隐藏到托盘
     hidden_to_tray: bool,
     /// 请求退出
     quit: bool,
+    /// egui 上下文：控制通道执行的命令需要它（起后台任务 / 重绘）
+    egui_ctx: egui::Context,
+    /// 本地控制通道（启动时监听 loopback 临时端口）
+    control: Option<control::Server>,
+    /// 上次检查 ephemeral TTL 的时刻
+    last_ephemeral_check: std::time::Instant,
 }
 
 impl App {
@@ -204,9 +206,9 @@ impl App {
         // 设置要最先读：风格决定后面整套配色的取值，语言决定后面所有文案
         let settings = Settings::load();
         theme::set_dark(settings.theme == ThemeMode::Dark);
-        i18n::set(settings.language);
-
         let font = icon::install_cjk_font(&cc.egui_ctx);
+        // 没有中文字形时只临时回退，不覆盖用户保存在磁盘上的语言选择。
+        i18n::set(if font.is_some() { settings.language } else { Lang::En });
         apply_theme(&cc.egui_ctx);
         let font_note = match &font {
             Some(p) => trf!("中文字体: {}", p),
@@ -252,25 +254,16 @@ impl App {
             versions_fetched: false,
             installed: Installed::default(),
             installing: None,
-            market: Vec::new(),
-            market_loaded: false,
-            market_loading: false,
-            market_query: String::new(),
-            market_category: "全部".to_string(),
-            github_results: Vec::new(),
-            github_loading: false,
-            plugin_scan: plugins::ScanReport::default(),
-            plugin_row_h: PLUGIN_ROW_H_FALLBACK,
-            plugin_updates: BTreeMap::new(),
-            update_checking: false,
-            auto_update_ran: false,
             pending_confirm: None,
-            plugin_busy: None,
             toast: None,
             last_output: None,
             tray_ok,
+            cjk_available: font.is_some(),
             hidden_to_tray: false,
             quit: false,
+            egui_ctx: cc.egui_ctx.clone(),
+            control: None,
+            last_ephemeral_check: std::time::Instant::now(),
         };
 
         // 启动即用缓存秒开，再后台刷新
@@ -280,6 +273,8 @@ impl App {
         }
         app.installed = versions::installed();
         // 版本是按实例分开的，这里不预扫；进「版本」页时按选中实例现扫（见 console_versions）
+        // 上次异常退出可能留下 ephemeral 实例：启动时先清掉（验证实例不该跨启动残留）
+        app.cleanup_stale_ephemeral();
         // 实例列表来自设置（0.2.5 及以前的配置在 load() 里已迁移）
         app.insts = app
             .settings
@@ -298,7 +293,6 @@ impl App {
             app.insts.push(InstItem::new(cfg));
         }
         app.refresh_versions(&cc.egui_ctx);
-        app.refresh_plugins(&cc.egui_ctx);
         // 附加模式：端口已经在监听（用户之前自己开的）就算运行中。
         // 逐个实例查——多实例下"DSH 是否在运行"是每个实例各自的问题。
         let host = app.settings.host_port().0;
@@ -310,6 +304,21 @@ impl App {
         // 迁移只发生在内存里——不写回的话文件一直是旧形态，用户看不到自己的实例
         // 配置长什么样，手工改也无从下手。这里写一次，之后只在真的有改动时再写。
         app.persist_instances();
+
+        // 本地控制通道：只绑 127.0.0.1 的临时端口，描述文件写 %TEMP%
+        match control::Server::start(cc.egui_ctx.clone()) {
+            Ok(server) => {
+                config::log(&format!(
+                    "control channel listening on 127.0.0.1:{} (pid {})",
+                    server.port,
+                    std::process::id()
+                ));
+                app.control = Some(server);
+            }
+            Err(e) => {
+                config::log(&format!("control channel disabled: {}", e));
+            }
+        }
         app
     }
 
@@ -322,14 +331,6 @@ impl App {
 
     fn sel_item(&self) -> Option<&InstItem> {
         self.insts.get(self.sel())
-    }
-
-    /// 选中实例的 DSH_HOME（插件页按它扫描）。
-    fn selected_home(&self) -> std::path::PathBuf {
-        match self.sel_item() {
-            Some(i) => i.inst.home(),
-            None => config::dsh_home(),
-        }
     }
 
     /// 选中实例用的 DSH 版本（空 = 全局安装那一份）。
@@ -369,12 +370,65 @@ impl App {
             self.settings.url = first.url(&host);
             self.settings.profile = first.profile.clone();
         }
-        self.settings.save();
+        if let Err(e) = self.settings.save() {
+            config::log(&format!("save settings failed: {}", e));
+        }
+    }
+
+    /// 启动时清掉上次残留的临时实例（验证实例不跨启动残留）。
+    fn cleanup_stale_ephemeral(&mut self) {
+        let stale: Vec<String> = self
+            .settings
+            .instances
+            .iter()
+            .filter(|i| i.ephemeral)
+            .map(|i| i.id.clone())
+            .collect();
+        if stale.is_empty() {
+            return;
+        }
+        for id in &stale {
+            let _ = config::remove_instance_dir(id);
+            config::log(&format!("removed leftover ephemeral instance {}", id));
+        }
+        let removed: std::collections::HashSet<String> = stale.iter().cloned().collect();
+        self.settings.instances.retain(|i| !i.ephemeral);
+        for i in &mut self.settings.instances {
+            if i.parent_id
+                .as_deref()
+                .map(|p| removed.contains(p))
+                .unwrap_or(false)
+            {
+                i.parent_id = None;
+            }
+        }
+        if let Err(e) = self.settings.save() {
+            config::log(&format!("save settings failed: {}", e));
+        }
     }
 
     /// 新建一个实例（不动任何正在运行的进程）。
     fn add_instance(&mut self) {
-        let name = trf!("实例 {}", self.insts.len() + 1);
+        if self.insts.iter().filter(|i| !i.inst.cfg.is_global()).count()
+            >= settings::MAX_INSTANCES
+        {
+            self.toast = Some((
+                trf!("实例总数已达上限 {}：先删掉不再用的实例", settings::MAX_INSTANCES),
+                true,
+            ));
+            return;
+        }
+        // 实例名全局唯一（大小写不敏感）：从「实例 N」起，重名就往后跳
+        let mut n = self.insts.len() + 1;
+        let mut name = trf!("实例 {}", n);
+        while self
+            .insts
+            .iter()
+            .any(|i| i.inst.cfg.name.trim().to_lowercase() == name.trim().to_lowercase())
+        {
+            n += 1;
+            name = trf!("实例 {}", n);
+        }
         let settings = self.settings.clone();
         // id 要同时避开：① 当前实例列表 ② 磁盘上遗留的数据目录
         // （instances/<id> 与旧的 homes/<id>，见 config::existing_instance_ids）
@@ -402,7 +456,8 @@ impl App {
         // 新建之后停在「概览」：配置就在那一页，用户接着改端口/版本最顺手
         self.section = Section::Overview;
         self.persist_instances();
-        self.rescan_plugins();
+        // 新建后就把「启动器控制」技能放进它的 DSH_HOME（幂等，失败只记日志）
+        let _ = dsh::install_launcher_skill(&self.insts[idx].inst.cfg.resolved_home());
         let port = self.insts[idx].inst.cfg.port;
         self.toast = Some((trf!("已新建实例（端口 {}）", port), false));
     }
@@ -472,29 +527,133 @@ impl App {
     /// 删磁盘数据是不可逆的，所以界面上点「删除」时先走一次确认
     /// （见 `InstanceAct::Remove` 的处理），这里只负责真正执行。
     fn remove_instance_by_id(&mut self, id: &str) {
-        let Some(idx) = self.insts.iter().position(|i| i.inst.cfg.id == id) else {
-            return; // 已经不在了（重复确认 / 列表变了），当成已完成
+        let Some(cfg) = self.cfg_of(id) else {
+            return;
         };
-        if self.insts[idx].inst.cfg.is_global() {
+        if cfg.is_global() {
             self.toast = Some((tr!("全局实例不能删除").to_string(), true));
             return;
         }
-        let name = self.insts[idx].inst.cfg.name.clone();
-        // 先停再删：Windows 上正跑着的进程会占住它自己的 DSH_HOME
-        self.stop_instance(idx);
-        // 删它自己的那一整个目录（home + 自装的版本）。失败就**不删配置**——
-        // 否则界面上"已删除"，磁盘上却还留着几百 MB，用户再也找不到是谁占的。
-        if let Err(e) = config::remove_instance_dir(id) {
-            config::log(&format!("remove instance {} dir failed: {}", id, e));
-            self.toast = Some((trf!("没能删掉 {} 的目录，实例保留：{}", name, e), true));
-            return;
+        let name = cfg.name.clone();
+        // 子实例一起删（深→浅），避免留下 parent_id 悬空的实例
+        let mut ids: Vec<String> = self.descendant_ids(id);
+        ids.sort_by_key(|c| std::cmp::Reverse(self.depth_of_cfg(c)));
+        ids.push(id.to_string());
+        for cid in ids {
+            if let Err(e) = self.remove_one_instance(&cid, false) {
+                self.toast = Some((trf!("没能删掉 {} 的目录，实例保留：{}", cid, e), true));
+                self.persist_instances();
+                return;
+            }
+        }
+        self.persist_instances();
+        self.toast = Some((trf!("已删除实例 {}（含它的 DSH 主目录与已装版本）", name), false));
+    }
+
+    /// 按 id 找配置。
+    fn cfg_of(&self, id: &str) -> Option<&settings::InstanceConfig> {
+        self.insts.iter().find(|i| i.inst.cfg.id == id).map(|i| &i.inst.cfg)
+    }
+
+    /// 全部后代 id（顺序不保证）。
+    fn descendant_ids(&self, id: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack: Vec<String> = self
+            .insts
+            .iter()
+            .filter(|i| i.inst.cfg.parent_id.as_deref() == Some(id))
+            .map(|i| i.inst.cfg.id.clone())
+            .collect();
+        while let Some(c) = stack.pop() {
+            stack.extend(
+                self.insts
+                    .iter()
+                    .filter(|i| i.inst.cfg.parent_id.as_deref() == Some(c.as_str()))
+                    .map(|i| i.inst.cfg.id.clone()),
+            );
+            out.push(c);
+        }
+        out
+    }
+
+    /// 嵌套深度（全局/无 parent = 0）。
+    fn depth_of_cfg(&self, id: &str) -> usize {
+        let mut depth = 0;
+        let mut cur = id.to_string();
+        let mut guard = 0;
+        while let Some(c) = self.cfg_of(&cur) {
+            let Some(p) = c.parent_id.as_deref() else { break };
+            depth += 1;
+            guard += 1;
+            if guard > 16 {
+                break;
+            }
+            cur = p.to_string();
+        }
+        depth
+    }
+
+    /// 只删一个实例（不递归）：停进程、删数据目录、从内存列表移除。
+    fn remove_one_instance(&mut self, id: &str, keep_data: bool) -> Result<(), String> {
+        let Some(idx) = self.insts.iter().position(|i| i.inst.cfg.id == id) else {
+            return Ok(());
+        };
+        // 先停并**等进程真正退出**（最多 5s）：Windows 上进程占着文件时，
+        // 立刻 remove_dir_all 会失败并留下半删残骸。
+        if let Some(mut p) = self.insts[idx].inst.proc.take() {
+            config::log(&format!("stopping DSH tree pid={} before delete", p.pid));
+            p.shutdown();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if p.exited().is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        {
+            let inst = &mut self.insts[idx].inst;
+            inst.phase = instances::Phase::Stopped;
+            inst.token = None;
+            inst.running_since = None;
+            inst.boot_deadline = None;
+        }
+        // Windows 释放文件句柄可能比进程退出晚一点：删目录再重试几次
+        if !keep_data {
+            let mut last_err = None;
+            for _ in 0..8 {
+                match config::remove_instance_dir(id) {
+                    Ok(()) => {
+                        last_err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                }
+            }
+            if let Some(e) = last_err {
+                return Err(e);
+            }
         }
         self.insts.remove(idx);
-        // 其余实例可以删到一条不剩——全局实例还在，界面永远有得可选
+        // 指向已删实例的子实例改挂成无父，避免 parent_id 悬空
+        for i in &mut self.insts {
+            if i.inst.cfg.parent_id.as_deref() == Some(id) {
+                i.inst.cfg.parent_id = None;
+            }
+        }
         self.selected = self.sel();
-        self.persist_instances();
-        self.rescan_plugins();
-        self.toast = Some((trf!("已删除实例 {}（含它的 DSH 主目录与已装版本）", name), false));
+        Ok(())
+    }
+
+    /// 父实例的 ephemeral 后代 id（父停止/删除时一并清理）。
+    fn ephemeral_descendants(&self, id: &str) -> Vec<String> {
+        self.descendant_ids(id)
+            .into_iter()
+            .filter(|c| self.cfg_of(c).map(|i| i.ephemeral).unwrap_or(false))
+            .collect()
     }
 
     /// 启动一个实例。
@@ -506,19 +665,10 @@ impl App {
         let Some(item) = self.insts.get(idx) else { return };
         let name = item.inst.cfg.name.clone();
         let want_version = item.inst.cfg.version.trim().to_string();
-        let is_global = item.inst.cfg.is_global();
 
-        // 自建实例**只用自管版本**：没选版本就别启动。
-        // 直接回落到全局安装会让人以为"这个实例和全局实例是一回事"，
-        // 而它真正的差别（独立 DSH_HOME）又看不出来。引导去版本页选一个更诚实。
-        if !is_global && want_version.is_empty() {
-            self.section = Section::Versions;
-            self.toast = Some((
-                trf!("「{}」还没选版本：请在「版本」里装一个给它用", name),
-                true,
-            ));
-            return;
-        }
+        // 空版本 = 用**全局安装**那一份 DSH，但数据目录仍是这个实例自己的。
+        // 这是 CLI 低成本验证实例的默认做法（不必先装几百 MB 的自管版本）；
+        // 非空版本则必须已装到该实例的自管目录（见下面的后台安装分支）。
 
         // 指定了版本但自管目录里没装 → 先在后台装，装完自动接着启动。
         // 这个版本本来就是实例配置里选好的，所以不需要再"选用"（then_use = false）。
@@ -577,14 +727,18 @@ impl App {
             "starting instance {} on port {} via {} [{}]",
             name, port, entry.entry.display(), entry.source
         ));
-        match dsh::spawn_in(&entry, &host, port, &profile, &home, &log) {
+        // 技能注入：让这个实例里的 agent 知道「可以用启动器拉起同级实例」
+        if let Err(e) = dsh::install_launcher_skill(&home) {
+            config::log(&format!("install launcher skill failed: {}", e));
+        }
+        match dsh::spawn_in(&entry, &host, port, &profile, &home, &log, Some(&owner)) {
             Ok(spawned) => {
                 let now = std::time::Instant::now();
                 let item = &mut self.insts[idx];
                 item.inst.token = None;
                 item.inst.proc = Some(spawned);
                 item.inst.phase = instances::Phase::Starting;
-                // 与 instances 模块里的超时保持一致：DSH 要挂载整棵插件树，机器忙时明显变慢
+                // 与 instances 模块里的超时保持一致：DSH 要挂载整棵运行时树，机器忙时明显变慢
                 item.inst.boot_deadline =
                     Some(now + std::time::Duration::from_secs(INSTANCE_START_TIMEOUT_SECS));
                 self.toast = Some((trf!("{} 正在启动…", name), false));
@@ -596,8 +750,31 @@ impl App {
         }
     }
 
-    /// 关闭一个实例。
+    /// 关闭一个实例。父实例停止时，它的 ephemeral 后代一并清理。
     fn stop_instance(&mut self, idx: usize) {
+        let Some(id) = self.insts.get(idx).map(|i| i.inst.cfg.id.clone()) else {
+            return;
+        };
+        let children = self.ephemeral_descendants(&id);
+        for child in &children {
+            if let Err(e) = self.remove_one_instance(child, false) {
+                config::log(&format!(
+                    "cleanup ephemeral child {} failed: {}",
+                    child, e
+                ));
+            }
+        }
+        if let Some(idx) = self.insts.iter().position(|i| i.inst.cfg.id == id) {
+            self.stop_instance_raw(idx);
+        }
+        if !children.is_empty() {
+            // 级联删掉了配置：落盘
+            self.persist_instances();
+        }
+    }
+
+    /// 只停这个实例自己的进程树（不动子实例）。
+    fn stop_instance_raw(&mut self, idx: usize) {
         let host = self.host();
         let Some(item) = self.insts.get_mut(idx) else { return };
         let name = item.inst.cfg.name.clone();
@@ -692,209 +869,27 @@ impl App {
         });
     }
 
-    /// 实际生效的 profile：设置里为空时回落到默认 web
-    /// （自定义模式允许输入框暂时为空，不能把空串传给 dsh）。
-    fn profile(&self) -> String {
-        if let Some(i) = self.sel_item() {
-            return i.inst.cfg.profile_or_default();
-        }
-        let p = self.settings.profile.trim();
-        if p.is_empty() {
-            config::DEFAULT_PROFILE.to_string()
-        } else {
-            p.to_string()
-        }
-    }
-
-    /// 选中实例的插件操作上下文（插件装在哪、用哪一份 dsh CLI、版本在谁的目录里）。
-    fn ops(&self) -> plugins::Ops {
-        let instance = self
-            .sel_item()
-            .map(|i| i.inst.cfg.id.clone())
-            .unwrap_or_else(|| settings::GLOBAL_ID.to_string());
-        plugins::Ops::new(
-            &instance,
-            &self.profile(),
-            &self.selected_home(),
-            self.selected_version().as_deref(),
-        )
-    }
-
     fn refresh_versions(&mut self, ctx: &egui::Context) {
         self.installed = versions::installed();
         self.tasks.spawn(ctx, || TaskResult::Versions(versions::fetch_remote()));
     }
 
-    fn refresh_plugins(&mut self, ctx: &egui::Context) {
-        self.rescan_plugins();
-        self.reload_market(ctx);
-        self.check_plugin_updates(ctx);
-    }
 
-    /// 重新扫描已装插件。
-    ///
-    /// 扫描只读本地文件（profile 的 package.json / node_modules / cordis.patch.yml
-    /// 与全局 dsh 安装），毫秒级，所以直接在 UI 线程做——点了刷新马上就能看到结果。
-    fn rescan_plugins(&mut self) {
-        // 按**选中实例**的 DSH_HOME 扫：多实例各有一份 profile 与插件目录，
-        // 用全局那套扫出来的会是别的实例的插件列表。
-        let rep = self.ops().scan();
-        for w in &rep.warnings {
-            config::log(&format!("plugin scan: {}", w));
-        }
-        self.plugin_scan = rep;
-    }
 
-    /// 后台检查已装插件在 npm 上的最新版本。
-    ///
-    /// 只查"用户装的、而且能定位到包目录"的那些（GitHub / 本地路径装的自然查不到，
-    /// 界面据此把「更新」置灰）。查完如果开着"自动更新"，会接着自动装一轮。
-    fn check_plugin_updates(&mut self, ctx: &egui::Context) {
-        if self.update_checking {
-            return;
-        }
-        let names: Vec<String> = self
-            .plugin_scan
-            .plugins
-            .iter()
-            .filter(|p| p.dir.is_some())
-            .map(|p| p.package.clone())
-            .collect();
-        if names.is_empty() {
-            self.plugin_updates.clear();
-            return;
-        }
-        self.update_checking = true;
-        self.tasks.spawn(ctx, move || {
-            let (found, notes) = plugins::fetch_latest(&names);
-            TaskResult::PluginLatest(found, notes)
-        });
-    }
 
-    /// 有新版可更新的插件：(包名, 最新版本)。
-    fn outdated(&self) -> Vec<(String, String)> {
-        self.plugin_scan
-            .plugins
-            .iter()
-            .filter_map(|p| {
-                let latest = self.plugin_updates.get(&p.package)?;
-                plugins::is_newer(latest, &p.version).then(|| (p.package.clone(), latest.clone()))
-            })
-            .collect()
-    }
 
-    /// 开了"自动更新"就把能更新的都装到最新版（每次运行最多自动跑一轮）。
-    fn maybe_auto_update(&mut self, ctx: &egui::Context) {
-        if !self.settings.auto_update_plugins || self.auto_update_ran || self.plugin_busy.is_some() {
-            return;
-        }
-        let targets = self.outdated();
-        if targets.is_empty() {
-            return;
-        }
-        self.auto_update_ran = true;
-        let ops = self.ops();
-        self.plugin_busy = Some(trf!("正在自动更新 {} 个插件…", targets.len()));
-        config::log(&format!(
-            "auto-updating {} plugin(s): {}",
-            targets.len(),
-            targets.iter().map(|(n, v)| format!("{}@{}", n, v)).collect::<Vec<_>>().join(", ")
-        ));
-        self.tasks.spawn(ctx, move || {
-            let mut ok: Vec<String> = Vec::new();
-            let mut bad: Vec<String> = Vec::new();
-            for (name, latest) in &targets {
-                match ops.update_to_latest(name) {
-                    Ok(_) => {
-                        let actual = ops
-                            .installed_version(name)
-                            .unwrap_or_else(|| tr!("未知").to_string());
-                        ok.push(format!("{} {} → {}", name, latest, actual));
-                    }
-                    Err(e) => bad.push(format!("{}：{}", name, e)),
-                }
-            }
-            let mut text = String::new();
-            if !ok.is_empty() {
-                text.push_str(&trf!("已更新：\n  {}\n", ok.join("\n  ")));
-            }
-            if !bad.is_empty() {
-                text.push_str(&trf!("失败：\n  {}\n", bad.join("\n  ")));
-            }
-            if bad.is_empty() {
-                TaskResult::Op(trf!("已自动更新 {} 个插件", ok.len()), Ok(text))
-            } else {
-                TaskResult::Op(
-                    trf!("自动更新：{} 个成功、{} 个失败", ok.len(), bad.len()),
-                    Err(text),
-                )
-            }
-        });
-    }
 
-    /// 手动更新一个插件到最新版（后台跑 pnpm）。
-    fn update_plugin(&mut self, ctx: &egui::Context, package: String, latest: Option<String>) {
-        if self.plugin_busy.is_some() {
-            return;
-        }
-        self.plugin_busy = Some(trf!("正在把 {} 更新到最新版…", package));
-        let ops = self.ops();
-        let label = package.clone();
-        self.tasks.spawn(ctx, move || match ops.update_to_latest(&package) {
-            Ok(text) => {
-                // 报告**磁盘上实际装到的版本**：npm 的 latest 与 pnpm 落盘的版本
-                // 可能差一档（pnpm 有最小发布年龄策略）
-                let actual = ops.installed_version(&package);
-                let tail = match (&actual, &latest) {
-                    (Some(got), Some(want)) if got != want => {
-                        trf!("（实际装到 {}，npm 的 latest 是 {}）", got, want)
-                    }
-                    (Some(got), _) => format!("（{}）", got),
-                    (None, Some(want)) => trf!("（目标 {}）", want),
-                    (None, None) => String::new(),
-                };
-                TaskResult::Op(trf!("{} 已更新到最新版{}", label, tail), Ok(text))
-            }
-            Err(e) => TaskResult::Op(trf!("更新 {} 失败", label), Err(e)),
-        });
-    }
 
-    /// 插件行动作的分发。
-    ///
-    /// 「更新」在**自动更新关着**的时候要先确认（设置里那句"需要用户确认后才能更新"）；
-    /// 开着就直接装——那是用户自己选的"自动"。
-    fn run_installed_action(&mut self, ctx: &egui::Context, a: InstalledAction) {
-        match a {
-            InstalledAction::None => {}
-            InstalledAction::Uninstall(pkg) => self.uninstall_plugin(ctx, pkg),
-            InstalledAction::Toggle { label, ids, enabled } => {
-                self.toggle_plugin(ctx, label, ids, enabled)
-            }
-            InstalledAction::Update { package, latest } => {
-                if self.settings.auto_update_plugins {
-                    self.update_plugin(ctx, package, latest);
-                } else {
-                    self.pending_confirm = Some(ConfirmAction::Update { package, latest });
-                }
-            }
-            InstalledAction::OpenRepo(url) => {
-                if let Err(e) = webui::open_url(&url) {
-                    self.toast = Some((e, true));
-                }
-            }
-        }
-    }
 
     /// 待确认条：写在配置/装包之前问一句（确认 / 取消）。
     fn confirm_bar(&mut self, ui: &mut egui::Ui) {
         let Some(c) = self.pending_confirm.clone() else {
             return;
         };
-        let ctx = ui.ctx().clone();
         egui::Frame::NONE
             .fill(theme::warn_soft())
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(12, 8))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(14, 10))
             .stroke(egui::Stroke::new(1.0, theme::warn().gamma_multiply(0.4)))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -905,10 +900,10 @@ impl App {
                     ui.set_max_width(ui.available_width());
                     ui.label(
                         egui::RichText::new(c.question())
-                            .size(13.0)
+                            .size(FS_BODY)
                             .color(theme::text()),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(GAP_S);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                         // 危险动作（删数据）用警示色，普通确认用主色
                         let (fill, text_col) = if c.is_destructive() {
@@ -917,16 +912,15 @@ impl App {
                             (theme::accent_solid(), egui::Color32::WHITE)
                         };
                         let ok = egui::Button::new(
-                            egui::RichText::new(c.ok_label()).size(13.5).color(text_col),
+                            egui::RichText::new(c.ok_label()).size(FS_BODY).color(text_col),
                         )
                         .fill(fill)
-                        .stroke(egui::Stroke::NONE);
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(8.0)
+                        .min_size(egui::vec2(0.0, BTN_H));
                         if ui.add(ok).clicked() {
                             self.pending_confirm = None;
                             match c.clone() {
-                                ConfirmAction::Update { package, latest } => {
-                                    self.update_plugin(&ctx, package, latest)
-                                }
                                 // **不能在这里直接删**：确认条是在 console_overview 里画的，
                                 // 此刻 self 还被那一帧借用着，而列表一变短，同帧后面记下的
                                 // 下标就悬空了（曾经直接 panic：「len is 1 but the index is 1」）。
@@ -942,22 +936,13 @@ impl App {
                                 }
                             }
                         }
-                        if ui.button(tr!("取消")).clicked() {
+                        if btn_secondary(ui, tr!("取消")).clicked() {
                             self.pending_confirm = None;
                         }
                     });
                 });
             });
-        ui.add_space(8.0);
-    }
-
-    /// 重新抓插件市场（后台线程，旧列表先留在界面上，抓回来再替换）。
-    fn reload_market(&mut self, ctx: &egui::Context) {
-        if self.market_loading {
-            return;
-        }
-        self.market_loading = true;
-        self.tasks.spawn(ctx, || TaskResult::Market(plugins::fetch_market()));
+        ui.add_space(GAP_S);
     }
 
     /// 起停入口：作用于**当前选中的**实例。
@@ -1013,49 +998,8 @@ impl App {
         });
     }
 
-    /// 插件：安装（**装到选中实例**的 profile 里）。
-    fn install_plugin(&mut self, ctx: &egui::Context, p: PluginInfo) {
-        let spec = if !p.npm.is_empty() { p.npm.clone() } else { p.install.clone() };
-        if spec.is_empty() {
-            self.toast = Some((tr!("该插件没有可用的安装标识").into(), true));
-            return;
-        }
-        self.plugin_busy = Some(trf!("正在安装 {} …", p.name));
-        let ops = self.ops();
-        let label = p.name.clone();
-        self.tasks.spawn(ctx, move || match ops.install(&spec) {
-            Ok(text) => TaskResult::Op(trf!("已安装 {}", label), Ok(text)),
-            Err(e) => TaskResult::Op(trf!("安装 {} 失败", label), Err(e)),
-        });
-    }
 
-    /// 插件：卸载（作用于选中实例）。
-    fn uninstall_plugin(&mut self, ctx: &egui::Context, package: String) {
-        self.plugin_busy = Some(trf!("正在卸载 {} …", package));
-        let ops = self.ops();
-        let label = package.clone();
-        self.tasks.spawn(ctx, move || match ops.uninstall(&package) {
-            Ok(text) => TaskResult::Op(trf!("已卸载 {}", label), Ok(text)),
-            Err(e) => TaskResult::Op(trf!("卸载 {} 失败", label), Err(e)),
-        });
-    }
 
-    /// 插件：启用/禁用（一个包可能对应多个 cordis 条目 id，一起改）。
-    ///
-    /// 改的是**选中实例**的 `cordis.patch.yml`——多实例各有自己的 profile 目录。
-    fn toggle_plugin(&mut self, ctx: &egui::Context, label: String, ids: Vec<String>, enabled: bool) {
-        match self.ops().toggle_ids(&ids, enabled) {
-            Ok(()) => {
-                self.rescan_plugins();
-                self.toast = Some((
-                    trf!("{} 已{}", label, if enabled { "启用" } else { "禁用" }),
-                    false,
-                ));
-                let _ = ctx;
-            }
-            Err(e) => self.toast = Some((e, true)),
-        }
-    }
 
     /// 处理托盘动作。
     fn handle_tray(&mut self, ctx: &egui::Context) {
@@ -1070,7 +1014,9 @@ impl App {
                     self.settings.close_action =
                         if to_tray { CloseAction::Tray } else { CloseAction::Exit };
                     tray::set_close_to_tray(to_tray);
-                    self.settings.save();
+                    if let Err(e) = self.settings.save() {
+                        config::log(&format!("save settings failed: {}", e));
+                    }
                 }
                 TrayAction::Quit => self.quit = true,
             }
@@ -1100,31 +1046,6 @@ impl App {
                     if !self.versions_fetched {
                         self.toast = Some((trf!("版本列表获取失败：{}", e), true));
                     }
-                }
-                TaskResult::Market(Ok(list)) => {
-                    self.market = list;
-                    self.market_loaded = true;
-                    self.market_loading = false;
-                }
-                TaskResult::Market(Err(e)) => {
-                    self.market_loading = false;
-                    self.toast = Some((trf!("插件市场加载失败：{}", e), true));
-                }
-                TaskResult::Github(Ok(list)) => {
-                    self.github_results = list;
-                    self.github_loading = false;
-                }
-                TaskResult::Github(Err(e)) => {
-                    self.github_loading = false;
-                    self.toast = Some((trf!("GitHub 搜索失败：{}", e), true));
-                }
-                TaskResult::PluginLatest(found, notes) => {
-                    self.plugin_updates = found;
-                    self.update_checking = false;
-                    for n in &notes {
-                        config::log(&format!("plugin update check: {}", n));
-                    }
-                    self.maybe_auto_update(ctx);
                 }
                 TaskResult::VersionReady(ver, res) => {
                     // 哪个实例在等这个版本
@@ -1179,7 +1100,6 @@ impl App {
                 TaskResult::Op(title, res) => {
                     self.installing = None;
                     self.uninstalling_global = false;
-                    self.plugin_busy = None;
                     match res {
                         Ok(text) => {
                             self.toast = Some((title, false));
@@ -1191,9 +1111,6 @@ impl App {
                         }
                     }
                     self.installed = versions::installed();
-                    self.rescan_plugins();
-                    // 装/卸/更新之后重新看一眼最新版本（自动更新也在这里被触发）
-                    self.check_plugin_updates(ctx);
                 }
             }
         }
@@ -1250,18 +1167,290 @@ impl App {
 
         // 起来了就按设置自动开浏览器（只对刚就绪的那些）
         for idx in newly_up {
-            let (name, url, token) = {
+            let (name, url, token, no_browser) = {
                 let i = &self.insts[idx].inst;
-                (i.cfg.name.clone(), i.url(&host), i.token.clone())
+                (
+                    i.cfg.name.clone(),
+                    i.url(&host),
+                    i.token.clone(),
+                    i.suppress_auto_browser,
+                )
             };
             config::log(&format!("instance {} web UI is up", name));
             self.toast = Some((trf!("{} 已启动", name), false));
-            if self.settings.auto_open_browser {
+            if self.settings.auto_open_browser && !no_browser {
                 let _ = webui::open_web_ui(&url, token.as_deref());
             }
+            // 只影响这一次启动
+            self.insts[idx].inst.suppress_auto_browser = false;
         }
 
         self.starting_count = starting;
+    }
+
+    /// 处理 CLI 控制请求：UI 线程串行执行，结果原路回给通道线程。
+    fn poll_control(&mut self) {
+        let Some(server) = self.control.take() else { return };
+        while let Ok(incoming) = server.rx.try_recv() {
+            let result = control::execute(
+                incoming.request.command.clone(),
+                self,
+                incoming.request.caller.as_deref(),
+            );
+            let line = control::reply_line(result);
+            let _ = incoming.reply.send(line);
+        }
+        self.control = Some(server);
+    }
+
+    /// ephemeral 实例 TTL：每 5 秒查一次，到点自动停+删。
+    fn tick_ephemeral(&mut self) {
+        if self.last_ephemeral_check.elapsed() < std::time::Duration::from_secs(5) {
+            return;
+        }
+        self.last_ephemeral_check = std::time::Instant::now();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let expired: Vec<String> = self
+            .insts
+            .iter()
+            .filter(|i| i.inst.cfg.ephemeral && !i.inst.cfg.is_global())
+            .filter(|i| {
+                let ttl = if i.inst.cfg.ttl_secs == 0 {
+                    settings::DEFAULT_TTL_SECS
+                } else {
+                    i.inst.cfg.ttl_secs
+                };
+                i.inst.cfg.created_at > 0 && now >= i.inst.cfg.created_at.saturating_add(ttl)
+            })
+            .map(|i| i.inst.cfg.id.clone())
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        for id in expired {
+            config::log(&format!("ephemeral instance {} expired; removing", id));
+            if let Err(e) = self.remove_one_instance(&id, false) {
+                config::log(&format!("ephemeral cleanup {} failed: {}", id, e));
+            }
+        }
+        self.persist_instances();
+    }
+}
+
+// ------------------------------------------------------------------ 控制面后端
+
+impl control::Backend for App {
+    fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    fn settings_mut(&mut self) -> &mut Settings {
+        &mut self.settings
+    }
+
+    fn launcher_running(&self) -> bool {
+        true
+    }
+
+    fn running_ids(&self) -> Vec<String> {
+        let host = self.host();
+        self.insts
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.inst.phase,
+                    instances::Phase::Running | instances::Phase::Starting
+                ) || webui::listening(&host, i.inst.cfg.port)
+            })
+            .map(|i| i.inst.cfg.id.clone())
+            .collect()
+    }
+
+    fn is_running(&self, id: &str) -> bool {
+        let host = self.host();
+        self.insts
+            .iter()
+            .find(|i| i.inst.cfg.id == id)
+            .map(|i| {
+                matches!(
+                    i.inst.phase,
+                    instances::Phase::Running | instances::Phase::Starting
+                ) || webui::listening(&host, i.inst.cfg.port)
+            })
+            .unwrap_or(false)
+    }
+
+    fn state(&self, id: &str) -> String {
+        self.insts
+            .iter()
+            .find(|i| i.inst.cfg.id == id)
+            .map(|i| match &i.inst.phase {
+                instances::Phase::Running => "running",
+                instances::Phase::Starting => "starting",
+                instances::Phase::Failed(_) => "failed",
+                instances::Phase::Stopped => {
+                    if self.is_running(id) {
+                        "running"
+                    } else {
+                        "stopped"
+                    }
+                }
+            })
+            .unwrap_or("stopped")
+            .to_string()
+    }
+
+    fn token(&self, id: &str) -> Option<String> {
+        self.insts
+            .iter()
+            .find(|i| i.inst.cfg.id == id)
+            .and_then(|i| i.inst.token.clone())
+    }
+
+    fn url(&self, id: &str) -> String {
+        let host = self.host();
+        self.insts
+            .iter()
+            .find(|i| i.inst.cfg.id == id)
+            .map(|i| i.inst.url(&host))
+            .unwrap_or_default()
+    }
+
+    fn start(&mut self, id: &str, no_browser: bool) -> Result<(), control::CtlError> {
+        let Some(idx) = self.insts.iter().position(|i| i.inst.cfg.id == id) else {
+            return Err(control::CtlError::new(
+                control::EXIT_NOT_FOUND,
+                format!("找不到实例：{}", id),
+            ));
+        };
+        {
+            let cfg = &self.insts[idx].inst.cfg;
+            let v = cfg.version.trim();
+            // 空版本 = 用全局安装那一份（配自己的 DSH_HOME），允许启动；
+            // 非空版本必须已装到该实例的自管目录（CLI 不是安装入口）。
+            if !cfg.is_global()
+                && !v.is_empty()
+                && dsh::installed_managed_version(&cfg.id, v).is_none()
+            {
+                return Err(control::CtlError::new(
+                    control::EXIT_CONFLICT,
+                    format!("版本 {} 还没装到这个实例的自管目录", v),
+                ));
+            }
+        }
+        if no_browser {
+            self.insts[idx].inst.suppress_auto_browser = true;
+        }
+        let ctx = self.egui_ctx.clone();
+        self.start_instance(idx, &ctx);
+        Ok(())
+    }
+
+    fn stop(&mut self, id: &str) -> Result<(), control::CtlError> {
+        let Some(idx) = self.insts.iter().position(|i| i.inst.cfg.id == id) else {
+            return Err(control::CtlError::new(
+                control::EXIT_NOT_FOUND,
+                format!("找不到实例：{}", id),
+            ));
+        };
+        self.stop_instance(idx);
+        Ok(())
+    }
+
+    fn open(&mut self, id: &str) -> Result<(), control::CtlError> {
+        let Some(idx) = self.insts.iter().position(|i| i.inst.cfg.id == id) else {
+            return Err(control::CtlError::new(
+                control::EXIT_NOT_FOUND,
+                format!("找不到实例：{}", id),
+            ));
+        };
+        if !self.is_running(id) {
+            return Err(control::CtlError::new(
+                control::EXIT_CONFLICT,
+                "实例没在运行：先 start",
+            ));
+        }
+        self.open_instance_ui(idx);
+        Ok(())
+    }
+
+    fn remove_instance(&mut self, id: &str, keep_data: bool) -> Result<(), control::CtlError> {
+        self.remove_one_instance(id, keep_data)
+            .map_err(|e| control::CtlError::new(control::EXIT_CONFLICT, e))?;
+        self.settings.instances.retain(|i| i.id != id);
+        self.persist_instances();
+        Ok(())
+    }
+
+    fn save_settings(&mut self) -> Result<(), control::CtlError> {
+        // 只用设置里的实例列表：控制面的 create/update/delete 已经同步过 insts。
+        // **不能**在这里重建 url/profile——否则 `settings set url` 会被实例覆盖。
+        self.settings
+            .save()
+            .map_err(|e| {
+                control::CtlError::new(control::EXIT_CONFLICT, format!("保存设置失败：{}", e))
+            })
+    }
+
+    fn verify_deleted(&mut self, ids: &[String]) -> Result<(), control::CtlError> {
+        for id in ids {
+            if self.settings.instances.iter().any(|i| &i.id == id)
+                || self.insts.iter().any(|i| &i.inst.cfg.id == id)
+            {
+                return Err(control::CtlError::new(
+                    control::EXIT_CONFLICT,
+                    format!("删除后实例 {} 仍在内存/配置里", id),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn on_create(&mut self, cfg: &settings::InstanceConfig) {
+        self.insts.push(InstItem::new(cfg.clone()));
+        self.selected = self.insts.len() - 1;
+        self.page = Page::Console;
+        self.section = Section::Overview;
+        let _ = dsh::install_launcher_skill(&cfg.resolved_home());
+        self.egui_ctx.request_repaint();
+    }
+
+    fn on_update(&mut self, cfg: &settings::InstanceConfig) {
+        if let Some(item) = self.insts.iter_mut().find(|i| i.inst.cfg.id == cfg.id) {
+            item.inst.cfg = cfg.clone();
+        }
+        self.egui_ctx.request_repaint();
+    }
+
+    fn on_delete(&mut self, _id: &str) {
+        self.selected = self.sel();
+        self.egui_ctx.request_repaint();
+    }
+
+    fn settings_changed(&mut self) {
+        // url/profile 是全局实例的镜像：同步 settings 与 GUI 内存两边，
+        // 否则下一次 persist_instances() 会用旧实例配置把它们覆盖回去。
+        self.settings.sync_global_instance_mirror();
+        let global = self
+            .settings
+            .instances
+            .iter()
+            .find(|i| i.is_global())
+            .cloned();
+        if let Some(g) = global {
+            if let Some(item) = self.insts.iter_mut().find(|i| i.inst.cfg.is_global()) {
+                item.inst.cfg.port = g.port;
+                item.inst.cfg.profile = g.profile.clone();
+            }
+        }
+        i18n::set(if self.cjk_available { self.settings.language } else { Lang::En });
+        theme::set_dark(self.settings.theme == ThemeMode::Dark);
+        apply_theme(&self.egui_ctx);
+        tray::set_close_to_tray(self.settings.close_action == CloseAction::Tray);
+        self.egui_ctx.request_repaint();
     }
 }
 
@@ -1274,6 +1463,9 @@ impl eframe::App for App {
         self.poll_tasks(ctx);
         self.poll_dsh();
         self.handle_tray(ctx);
+        // CLI 控制请求：在 UI 线程执行，建/改实例与设置实时进界面
+        self.poll_control();
+        self.tick_ephemeral();
 
         if self.quit {
             self.shutdown();
@@ -1305,12 +1497,12 @@ impl eframe::App for App {
         self.top_bar(ui);
 
         let nav = egui::Panel::left("nav")
-            .exact_size(190.0)
+            .exact_size((ui.available_width() * 0.215).clamp(190.0, 248.0))
             .resizable(false)
             .frame(
                 egui::Frame::NONE
                     .fill(theme::sidebar())
-                    .inner_margin(egui::Margin::symmetric(12, 14)),
+                    .inner_margin(egui::Margin::symmetric(12, 16)),
             )
             .show(ui, |ui| self.sidebar(ui));
         // 侧栏右侧分隔线
@@ -1321,14 +1513,18 @@ impl eframe::App for App {
             egui::Stroke::new(1.0, theme::border()),
         );
 
-        // 提示条配色：tuple 的第二项为 true 表示「这是错误」
-        if let Some((_, is_err)) = self.toast.as_ref() {
-            let bg = if *is_err { theme::err_soft() } else { theme::ok_soft() };
+        // 提示条：底部内嵌圆角卡片（左右留白，不铺满整条）
+        if self.toast.is_some() {
             egui::Panel::bottom("toast")
                 .frame(
                     egui::Frame::NONE
-                        .fill(bg)
-                        .inner_margin(egui::Margin::symmetric(16, 12)),
+                        .fill(theme::bg())
+                        .inner_margin(egui::Margin {
+                            left: 12,
+                            right: 12,
+                            top: 8,
+                            bottom: 12,
+                        }),
                 )
                 .show(ui, |ui| self.toast_bar(ui));
         }
@@ -1388,46 +1584,46 @@ mod theme {
     // —— 画布与表面 ——
     /// 窗口画布（最底层）
     pub fn bg() -> Color32 {
-        pick(0xf3f5fa, 0x101319)
+        pick(0xf4f6fa, 0x0e1218)
     }
     /// 顶栏 / 侧栏
     pub fn sidebar() -> Color32 {
-        pick(0xffffff, 0x1a1f28)
+        pick(0xffffff, 0x171c24)
     }
     /// 卡片表面
     pub fn card() -> Color32 {
-        pick(0xffffff, 0x1a1f28)
+        pick(0xffffff, 0x181e27)
     }
     /// 控件底（次要按钮 / 输入框 / 提示条）
     pub fn surface() -> Color32 {
-        pick(0xf1f4f9, 0x232a35)
+        pick(0xf2f5fa, 0x222a36)
     }
     /// 控件悬停底
     pub fn surface_hover() -> Color32 {
-        pick(0xe6ecf6, 0x2d3644)
+        pick(0xe9eef7, 0x2c3543)
     }
 
     // —— 主色与语义色 ——
     pub fn accent() -> Color32 {
-        pick(0x2f6feb, 0x74a9ff)
+        pick(0x1d54bd, 0x96bcff)
     }
     pub fn accent_soft() -> Color32 {
         pick(0xe8f0ff, 0x1e2d49)
     }
     pub fn ok() -> Color32 {
-        pick(0x148a4a, 0x5fd684)
+        pick(0x07673f, 0x68dfa2)
     }
     pub fn ok_soft() -> Color32 {
         pick(0xe6f7ec, 0x14301f)
     }
     pub fn warn() -> Color32 {
-        pick(0xb0690a, 0xf3c65c)
+        pick(0x895006, 0xf3c65c)
     }
     pub fn warn_soft() -> Color32 {
         pick(0xfdf3e2, 0x33280f)
     }
     pub fn err() -> Color32 {
-        pick(0xd6332e, 0xff8279)
+        pick(0xb5232b, 0xff948e)
     }
     pub fn err_soft() -> Color32 {
         pick(0xfdeceb, 0x3a1c1b)
@@ -1438,13 +1634,13 @@ mod theme {
     // 但拿它们当按钮底再配白字就糊了（亮蓝上的白字对比度只有 ~2:1）。
     // 所以按钮底色单独给一组饱和度够、白字压得住的实色。
     pub fn accent_solid() -> Color32 {
-        pick(0x2f6feb, 0x3574ee)
+        pick(0x215bd5, 0x2861d9)
     }
     pub fn ok_solid() -> Color32 {
-        pick(0x148a4a, 0x178a4a)
+        pick(0x0b7249, 0x087650)
     }
     pub fn err_solid() -> Color32 {
-        pick(0xd6332e, 0xdc3b36)
+        pick(0xc12732, 0xc42c39)
     }
 
     // —— 文字与描边 ——
@@ -1455,11 +1651,14 @@ mod theme {
     /// 次要文字：浅色下中灰（白底上足够清），深色下用**很亮的浅色**，
     /// 不做"深灰压黑底"那种看不清的处理
     pub fn dim() -> Color32 {
-        pick(0x5b6778, 0xd9e2f0)
+        pick(0x526177, 0xb7c6da)
     }
     /// 描边 / 分隔线
     pub fn border() -> Color32 {
-        pick(0xdfe5ee, 0x333d4d)
+        pick(0xe3e8f1, 0x2f3a4a)
+    }
+    pub fn control_border() -> Color32 {
+        pick(0x8996a9, 0x71839d)
     }
 }
 
@@ -1467,9 +1666,9 @@ mod theme {
 fn card_shadow() -> egui::epaint::Shadow {
     egui::epaint::Shadow {
         offset: [0, 2],
-        blur: if theme::is_dark() { 16 } else { 10 },
+        blur: if theme::is_dark() { 12 } else { 8 },
         spread: 0,
-        color: egui::Color32::from_black_alpha(if theme::is_dark() { 90 } else { 18 }),
+        color: egui::Color32::from_black_alpha(if theme::is_dark() { 60 } else { 15 }),
     }
 }
 
@@ -1493,6 +1692,8 @@ fn apply_theme(ctx: &egui::Context) {
     v.faint_bg_color = theme::surface();
     v.hyperlink_color = theme::accent();
     v.window_corner_radius = CornerRadius::same(12);
+    v.menu_corner_radius = CornerRadius::same(10);
+    v.popup_shadow = card_shadow();
     v.selection.bg_fill = theme::accent().gamma_multiply(0.28);
     v.selection.stroke = Stroke::new(1.0, theme::accent());
 
@@ -1506,13 +1707,13 @@ fn apply_theme(ctx: &egui::Context) {
     // 普通（次要按钮、勾选框）
     v.widgets.inactive.bg_fill = theme::surface();
     v.widgets.inactive.weak_bg_fill = theme::surface();
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, theme::border());
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, theme::control_border());
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, theme::text());
     v.widgets.inactive.corner_radius = radius;
     // 悬停
     v.widgets.hovered.bg_fill = theme::surface_hover();
     v.widgets.hovered.weak_bg_fill = theme::surface_hover();
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, theme::accent().gamma_multiply(0.5));
+    v.widgets.hovered.bg_stroke = Stroke::new(1.5, theme::accent());
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, theme::text());
     v.widgets.hovered.corner_radius = radius;
     // 按下 / 打开
@@ -1534,15 +1735,22 @@ fn apply_theme(ctx: &egui::Context) {
     // 字号整体调大一档，按钮/输入框这些标准控件才跟得上
     ctx.all_styles_mut(|style| {
         style.text_styles = [
-            (egui::TextStyle::Heading, egui::FontId::proportional(21.0)),
-            (egui::TextStyle::Body, egui::FontId::proportional(14.5)),
-            (egui::TextStyle::Button, egui::FontId::proportional(14.5)),
-            (egui::TextStyle::Small, egui::FontId::proportional(12.5)),
-            (egui::TextStyle::Monospace, egui::FontId::monospace(13.0)),
+            (egui::TextStyle::Heading, egui::FontId::proportional(FS_PAGE)),
+            (egui::TextStyle::Body, egui::FontId::proportional(FS_BODY)),
+            (egui::TextStyle::Button, egui::FontId::proportional(FS_BODY)),
+            (egui::TextStyle::Small, egui::FontId::proportional(FS_AUX)),
+            (egui::TextStyle::Monospace, egui::FontId::monospace(FS_AUX)),
         ]
         .into();
-        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.spacing.item_spacing = egui::vec2(GAP_S, GAP_S);
+        style.spacing.button_padding = egui::vec2(12.0, 8.0);
+        // 标准控件统一从 34 高起步：按钮、输入框、下拉框高度一致
+        style.spacing.interact_size = egui::vec2(40.0, BTN_H);
+        // 气泡/菜单：统一内边距、圆角与最大宽度（tooltip 复用 menu_margin）
+        style.spacing.menu_margin = egui::Margin::same(12);
+        style.spacing.tooltip_width = 380.0;
+        style.interaction.tooltip_delay = 0.35;
+        style.interaction.tooltip_grace_time = 0.2;
     });
 }
 
@@ -1551,7 +1759,7 @@ fn apply_theme(ctx: &egui::Context) {
 impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let panel = egui::Panel::top("top")
-            .exact_size(62.0)
+            .exact_size(64.0)
             .frame(
                 egui::Frame::NONE
                     .fill(theme::sidebar())
@@ -1560,19 +1768,19 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let tex = icon::logo_texture(ui.ctx(), theme::is_dark());
-                    ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(32.0, 32.0)));
-                    ui.add_space(10.0);
+                    ui.add(egui::Image::new(&tex).fit_to_exact_size(egui::vec2(30.0, 30.0)));
+                    ui.add_space(GAP_M);
                     ui.vertical(|ui| {
-                        ui.add_space(2.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
                         ui.label(
                             egui::RichText::new("DSH Launch Console")
-                                .size(17.0)
+                                .size(FS_TITLE)
                                 .strong()
                                 .color(theme::text()),
                         );
                         ui.label(
                             egui::RichText::new(tr!("DeepSeek Harness 启动器"))
-                                .size(12.5)
+                                .size(FS_AUX)
                                 .color(theme::dim()),
                         );
                     });
@@ -1621,13 +1829,13 @@ impl App {
             .hline(r.x_range(), r.bottom() - 0.5, egui::Stroke::new(1.0, theme::border()));
     }
 
-    /// 侧栏：**全局实例** + **新建实例** + **其余实例列表**，最下方是**设置**。
+    /// 侧栏：**全局实例** + **其余实例列表**，最下方固定「＋ 新建实例 / 设置 / 版本号」。
     ///
     /// 全局实例单独拎出来放在最上面：它不是"又一个实例"，而是全局那一份的代表，
-    /// 永远存在、不可删。新建实例紧跟在它下面（"再加一个"的动作紧挨着"已有的基准"），
-    /// 之后才是自己建的实例列表。设置放最底部——它偶尔才动一次，不该占着视线。
+    /// 永远存在、不可删。新建实例是**动作**、不是实例，放到最底部、设置上方：
+    /// 偶尔才点一次，不该混在实例列表里占视线；设置贴着底边上一格。
     fn sidebar(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(4.0);
+        ui.add_space(GAP_XS);
 
         let global_ver = self.installed.global.clone();
         let mut picked: Option<usize> = None;
@@ -1644,75 +1852,88 @@ impl App {
                 version_text(item.inst.configured_version(), global_ver.as_deref()),
                 item.inst.status_text()
             );
-            if sidebar_item(ui, selected, &item.inst.cfg.name, &hint, dot) {
+            let summary = format!(":{} · {}", item.inst.cfg.port, version_text(item.inst.configured_version(), global_ver.as_deref()));
+            if sidebar_item(ui, selected, tr!("全局实例"), &summary, &hint, dot) {
                 picked = Some(gidx);
             }
-        }
-
-        // —— 新建实例 ——
-        // 不带圆点：那个圆点表示"这个实例跑没跑"，而这一项是个**动作**、不是实例，
-        // 给它一个绿点会让人以为"已经有一个叫新建实例的在运行"。
-        if sidebar_item(ui, false, tr!("＋  新建实例"), tr!("另起一个独立的 DSH"), None) {
-            self.add_instance();
-            self.page = Page::Console;
         }
 
         // —— 其余实例（自己建的；多了就滚动）——
         let others: Vec<usize> = (0..self.insts.len())
             .filter(|i| !self.insts[*i].inst.cfg.is_global())
             .collect();
-        ui.add_space(10.0);
+        ui.add_space(GAP_M);
         ui.label(
             egui::RichText::new(trf!("其它实例（{}）", others.len()))
-                .size(11.5)
+                .size(FS_SMALL)
                 .color(theme::dim()),
         );
-        ui.add_space(4.0);
+        ui.add_space(GAP_XS);
 
-        let list_h = (ui.available_height() - 60.0).max(80.0);
-        egui::ScrollArea::vertical()
-            .id_salt("sidebar_instances")
-            .max_height(list_h)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for idx in others {
-                    let item = &self.insts[idx];
-                    let selected = self.page == Page::Console && self.sel() == idx;
-                    let dot = phase_dot(&item.inst.phase);
-                    let hint = trf!(
-                        "{}:{} · {} · {}",
-                        self.host(),
-                        item.inst.cfg.port,
-                        version_text(item.inst.configured_version(), global_ver.as_deref()),
-                        item.inst.status_text()
-                    );
-                    if sidebar_item(ui, selected, &item.inst.cfg.name, &hint, dot) {
-                        picked = Some(idx);
+        // 底部固定区（新建实例 + 设置 + 版本号）先留出来，列表不会被它挤没
+        const BOTTOM_RESERVE: f32 = 148.0;
+        let list_h = (ui.available_height() - BOTTOM_RESERVE).max(80.0);
+        if others.is_empty() {
+            ui.label(
+                egui::RichText::new(tr!("还没有其它实例"))
+                    .size(FS_SMALL)
+                    .color(theme::dim()),
+            );
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("sidebar_instances")
+                .max_height(list_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for idx in others {
+                        let item = &self.insts[idx];
+                        let selected = self.page == Page::Console && self.sel() == idx;
+                        let dot = phase_dot(&item.inst.phase);
+                        let hint = trf!(
+                            "{}:{} · {} · {}",
+                            self.host(),
+                            item.inst.cfg.port,
+                            version_text(item.inst.configured_version(), global_ver.as_deref()),
+                            item.inst.status_text()
+                        );
+                        let hint = if item.inst.cfg.ephemeral {
+                            format!("{} · {}", hint, tr!("临时"))
+                        } else {
+                            hint
+                        };
+                        let summary = format!(":{} · {}", item.inst.cfg.port, version_text(item.inst.configured_version(), global_ver.as_deref()));
+                        if sidebar_item(ui, selected, &item.inst.cfg.name, &summary, &hint, dot) {
+                            picked = Some(idx);
+                        }
+                        ui.add_space(GAP_XS);
                     }
-                    ui.add_space(4.0);
-                }
-            });
+                });
+        }
         if let Some(idx) = picked {
             if self.sel() != idx {
                 self.selected = idx;
-                self.rescan_plugins();
             }
             self.page = Page::Console;
         }
 
-        // —— 最下方：设置（自下而上摆，保证贴着底边）——
-        // 用的是"从底边往上排"的布局，所以**先摆的在最下面**：
-        // 版本号在最底下，设置压在它上面。
+        // —— 最下方（自下而上摆）：版本号 → 设置 → ＋ 新建实例 ——
+        // bottom_up 里**先摆的在最下面**：版本号贴底，设置压在它上面，
+        // 新建实例再往上一格——正好落在设置上方。
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-            ui.add_space(4.0);
+            ui.add_space(GAP_XS);
             ui.label(
                 egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .size(11.0)
+                    .size(FS_SMALL)
                     .color(theme::dim()),
             );
-            ui.add_space(4.0);
-            if sidebar_item(ui, self.page == Page::Launcher, tr!("设置"), "", None) {
+            ui.add_space(GAP_S);
+            if sidebar_item(ui, self.page == Page::Launcher, tr!("设置"), "", "", None) {
                 self.page = Page::Launcher;
+            }
+            ui.add_space(GAP_S);
+            if sidebar_action(ui, tr!("＋  新建实例")) {
+                self.add_instance();
+                self.page = Page::Console;
             }
         });
     }
@@ -1724,69 +1945,74 @@ impl App {
     /// 实例控制台 = **选中实例的设置页**。
     ///
     /// 一个实例的全部事情都在这一页：状态与启停、实例配置（名字/端口/profile/
-    /// 版本/DSH 主目录）、版本管理、插件管理。用顶部分段切换，因为它们都是
-    /// 同一个实例的属性——拆成四个侧栏页面会让人反复跳。
+    /// 版本/DSH 主目录）、版本管理。用顶部分段切换，因为它们都是
+    /// 同一个实例的属性——拆成三个侧栏页面会让人反复跳。
     fn tab_console(&mut self, ui: &mut egui::Ui) {
-        // 确认条必须在**取 idx / 画任何东西之前**渲染：用户在这里点「删除」时，
-        // 它会当场把实例从列表里移除，于是本帧后面记下的 idx 就成了越界下标
-        // （曾经就是这样：删完继续 self.insts[1]，len 只剩 1 → 直接 panic 退出）。
-        self.confirm_bar(ui);
-
         let idx = self.sel();
         let Some(item) = self.insts.get(idx) else {
-            ui.label(tr!("还没有实例。用左侧栏的「＋ 新建实例」加一个。"));
+            empty_state(ui, "+", tr!("还没有实例。用左侧栏的「＋ 新建实例」加一个。"));
             return;
         };
-        let name = item.inst.cfg.name.clone();
-        let status = item.inst.status_text();
-        let dot = match &item.inst.phase {
-            instances::Phase::Running => theme::ok(),
-            instances::Phase::Starting => theme::warn(),
-            instances::Phase::Failed(_) => theme::err(),
-            instances::Phase::Stopped => theme::dim(),
-        };
-
-        // —— 顶部：这是哪个实例 ——
+        let name = display_name(&item.inst.cfg).to_owned();
+        // 先为分段控件留出宽度，长名称仅在剩余区域内省略。
         ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-            ui.painter().circle_filled(r.center(), 6.0, dot);
-            ui.add_space(4.0);
-            ui.heading(egui::RichText::new(tr!("控制台")).size(21.0).color(theme::text()));
-            ui.label(
-                egui::RichText::new(format!("· {}", name))
-                    .size(15.0)
-                    .color(theme::dim()),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(egui::RichText::new(status).size(12.5).color(dot));
+            let width = (ui.available_width() - 196.0).max(1.0);
+            ui.allocate_ui_with_layout(egui::vec2(width, 42.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_width(width);
+                ui.heading(egui::RichText::new(tr!("控制台")).size(FS_PAGE).strong().color(theme::text()));
+                ui.label(egui::RichText::new("/").color(theme::dim()));
+                ui.add(egui::Label::new(egui::RichText::new(&name).size(FS_TITLE).color(theme::text())).truncate())
+                    .on_hover_text(&name);
             });
+            self.section_switch(ui);
         });
-        ui.add_space(8.0);
-
-        // —— 分段切换：同一个实例的三块 ——
-        ui.horizontal(|ui| {
-            let tabs = [
-                (Section::Overview, tr!("概览")),
-                (Section::Versions, tr!("版本")),
-                (Section::Plugins, tr!("插件")),
-            ];
-            for (sec, label) in tabs {
-                let selected = self.section == sec;
-                if ui.selectable_label(selected, egui::RichText::new(label).size(14.0)).clicked() {
-                    self.section = sec;
-                }
-            }
-        });
-        ui.add_space(10.0);
-
+        ui.add_space(GAP_S);
+        self.confirm_bar(ui);
         egui::ScrollArea::vertical()
             .id_salt(("console_body", idx, self.section as u8))
             .auto_shrink([false, false])
             .show(ui, |ui| match self.section {
                 Section::Overview => self.console_overview(ui, idx),
                 Section::Versions => self.console_versions(ui),
-                Section::Plugins => self.console_plugins(ui),
             });
+    }
+
+    fn section_switch(&mut self, ui: &mut egui::Ui) {
+        // —— 分段切换：胶囊式 tab，选中项实色高亮 ——
+        egui::Frame::NONE
+            .fill(theme::card())
+            .stroke(egui::Stroke::new(1.0, theme::border()))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::same(3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP_XS;
+                    for (sec, label) in [
+                        (Section::Overview, tr!("概览")),
+                        (Section::Versions, tr!("版本")),
+                    ] {
+                        let selected = self.section == sec;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(label).size(FS_BODY).color(if selected {
+                                egui::Color32::WHITE
+                            } else {
+                                theme::dim()
+                            }),
+                        )
+                        .fill(if selected {
+                            theme::accent_solid()
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        })
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(8.0)
+                        .min_size(egui::vec2(84.0, BTN_H));
+                        if ui.add(btn).clicked() {
+                            self.section = sec;
+                        }
+                    }
+                });
+        });
     }
 
     /// 概览：该实例的状态、启停、以及它的全部配置。
@@ -1815,73 +2041,60 @@ impl App {
         // —— 状态卡 ——
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(inst.status_text())
-                        .size(15.5)
-                        .strong()
-                        .color(theme::text()),
-                );
+                let (fg, bg) = match inst.phase {
+                    instances::Phase::Running => (theme::ok(), theme::ok_soft()),
+                    instances::Phase::Starting => (theme::warn(), theme::warn_soft()),
+                    instances::Phase::Failed(_) => (theme::err(), theme::err_soft()),
+                    instances::Phase::Stopped => (theme::dim(), theme::surface()),
+                };
+                status_chip(ui, &inst.status_text(), fg, bg);
                 if let Some(since) = inst.running_since {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             egui::RichText::new(trf!("已运行 {}", fmt_dur(since.elapsed().as_secs())))
-                                .size(13.0)
+                                .size(FS_AUX)
                                 .color(theme::dim()),
                         );
                     });
                 }
             });
-            ui.add_space(6.0);
             // 版本只在这里**显示**，改它去「版本」分段——那才是管版本的地方。
-            // 跳转按钮跟在信息行同一行，省得用户对着只读的一行找"在哪儿改"。
-            // 全局实例不给这个按钮：它固定用全局安装那一份，跳过去也只有一句
-            // "不能改版本"，不如不引导。
-            let global_ver = self.installed.global.clone();
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(trf!(
-                        "{}   profile {}   版本 {}",
-                        inst.url(&host),
-                        inst.cfg.profile_or_default(),
-                        version_text(inst.configured_version(), global_ver.as_deref())
-                    ))
-                    .size(12.5)
-                    .color(theme::dim()),
-                );
+            // 全局实例额外给一个「（固定）」小标签，tooltip 说明它为什么固定。
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP_L;
+                ui.add(egui::Label::new(egui::RichText::new(inst.url(&host)).monospace().color(theme::text())).wrap());
+                ui.label(egui::RichText::new(format!("Profile: {}", inst.cfg.profile_or_default())).size(FS_AUX).color(theme::dim()));
+                ui.label(egui::RichText::new(format!("DSH {}", version_text(inst.configured_version(), global_ver.as_deref()))).size(FS_AUX).color(theme::dim()));
                 if inst.cfg.is_global() {
                     ui.label(
                         egui::RichText::new(tr!("（固定）"))
-                            .size(11.5)
+                            .size(FS_SMALL)
                             .color(theme::dim()),
                     )
                     .on_hover_text(tr!(
                         "全局实例固定用全局安装的 DSH。要跑别的版本，新建一个实例。"
                     ));
-                } else if ui
-                    .small_button(tr!("改版本 →"))
-                    .on_hover_text(tr!("到「版本」分段选择这个实例用哪个 DSH 版本"))
-                    .clicked()
-                {
-                    self.section = Section::Versions;
                 }
             });
 
             if let instances::Phase::Failed(msg) = &inst.phase {
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new(msg).size(12.5).color(theme::err()));
+                ui.add_space(GAP_S);
+                ui.label(egui::RichText::new(msg).size(FS_AUX).color(theme::err()));
             }
 
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
+            ui.add_space(GAP_XS);
+            ui.horizontal_wrapped(|ui| {
                 let can_start = !starting && !installing;
-                let start_label = if live {
-                    tr!("▶  打开 Web UI")
+                let start_label = if starting {
+                    tr!("启动中…")
+                } else if running {
+                    tr!("打开 Web UI")
                 } else {
-                    tr!("▶  启动")
+                    tr!("启动实例")
                 };
                 let start_btn = egui::Button::new(
                     egui::RichText::new(start_label)
-                        .size(15.0)
+                        .size(FS_BODY)
                         .strong()
                         .color(if can_start { egui::Color32::WHITE } else { theme::dim() }),
                 )
@@ -1893,8 +2106,8 @@ impl App {
                     theme::ok_solid()
                 })
                 .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(180.0, 40.0))
-                .corner_radius(10.0);
+                .min_size(egui::vec2(168.0, BTN_H_PRIMARY))
+                .corner_radius(8.0);
                 if ui
                     .add_enabled(can_start, start_btn)
                     .on_hover_text(if installing {
@@ -1906,75 +2119,69 @@ impl App {
                     })
                     .clicked()
                 {
-                    self.pending_inst_act = Some((idx, InstanceAct::Start));
+                    self.pending_inst_act = Some((idx, if running { InstanceAct::OpenUi } else { InstanceAct::Start }));
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(GAP_S);
                 let stop_btn = egui::Button::new(
-                    egui::RichText::new(tr!("■  关闭"))
-                        .size(15.0)
+                    egui::RichText::new(tr!("停止实例"))
+                        .size(FS_BODY)
                         .strong()
                         .color(if stoppable { egui::Color32::WHITE } else { theme::dim() }),
                 )
                 .fill(if stoppable { theme::err_solid() } else { theme::surface() })
                 .stroke(egui::Stroke::NONE)
-                .min_size(egui::vec2(140.0, 40.0))
-                .corner_radius(10.0);
+                .min_size(egui::vec2(120.0, BTN_H_PRIMARY))
+                .corner_radius(8.0);
                 if ui
                     .add_enabled(stoppable, stop_btn)
-                    .on_disabled_hover_text(tr!(
-                        "这个 DSH 不是本启动器启动的，为避免误杀，启动器不会结束它"
-                    ))
+                    .on_disabled_hover_text(if running {
+                        tr!("这个 DSH 不是本启动器启动的，为避免误杀，启动器不会结束它").to_owned()
+                    } else { inst.status_text() })
                     .clicked()
                 {
                     self.pending_inst_act = Some((idx, InstanceAct::Stop));
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(GAP_S);
                 if ui
-                    .add_enabled(
-                        live,
-                        egui::Button::new(egui::RichText::new(tr!("🌐  浏览器")).size(15.0))
-                            .min_size(egui::vec2(120.0, 40.0))
-                            .corner_radius(10.0),
+                    .add(
+                        egui::Button::new(egui::RichText::new(tr!("复制地址")).size(FS_BODY))
+                            .min_size(egui::vec2(112.0, BTN_H_PRIMARY))
+                            .corner_radius(8.0),
                     )
                     .clicked()
                 {
-                    self.pending_inst_act = Some((idx, InstanceAct::OpenUi));
+                    ui.ctx().copy_text(inst.url(&host));
+                    self.toast = Some((tr!("已复制服务地址").to_owned(), false));
                 }
 
                 if installing {
-                    ui.add_space(8.0);
+                    ui.add_space(GAP_S);
                     ui.spinner();
                     ui.label(
                         egui::RichText::new(trf!(
                             "正在安装 {}…",
                             inst.installing.clone().unwrap_or_default()
                         ))
-                        .size(13.0)
+                        .size(FS_AUX)
                         .color(theme::warn()),
                     );
                 }
             });
         });
 
-        ui.add_space(12.0);
+        ui.add_space(GAP_M);
 
         // —— 实例配置 ——
         card(ui, |ui| {
             ui.label(
                 egui::RichText::new(tr!("实例配置"))
-                    .size(15.0)
+                    .size(FS_BODY)
                     .strong()
                     .color(theme::text()),
             );
-            ui.add_space(2.0);
-            ui.label(
-                egui::RichText::new(tr!("改完即时保存；正在运行的实例要重启才生效"))
-                    .size(12.0)
-                    .color(theme::dim()),
-            );
-            ui.add_space(8.0);
+            ui.add_space(GAP_S);
 
             let mut name = inst.cfg.name.clone();
             let mut port = inst.cfg.port.to_string();
@@ -1987,17 +2194,18 @@ impl App {
             // 全局实例：名字 / 版本 / 主目录都固定，不给改
             let is_global = inst.cfg.is_global();
 
+            let field_width = (ui.available_width() - 118.0).clamp(180.0, 760.0);
             egui::Grid::new(("inst_cfg", inst.cfg.id.as_str()))
                 .num_columns(2)
                 .spacing([12.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label(egui::RichText::new(tr!("名字")).size(12.5));
+                    ui.label(egui::RichText::new(tr!("名字")).size(FS_AUX));
                     if is_global {
                         // 全局实例的名字是固定的：它不是普通实例，
                         // 改成一个别的名字只会让"全局"这个说法失去指代
                         ui.label(
-                            egui::RichText::new(inst.cfg.name.clone())
-                                .size(13.0)
+                            egui::RichText::new(display_name(&inst.cfg))
+                                .size(FS_AUX)
                                 .strong()
                                 .color(theme::text()),
                         );
@@ -2009,7 +2217,24 @@ impl App {
                     }
                     ui.end_row();
 
-                    ui.label(egui::RichText::new(tr!("端口")).size(12.5));
+                    // 子实例的来源：只读展示父实例名字（parent_id 不构成层级）
+                    if let Some(pid) = inst.cfg.parent_id.clone() {
+                        let parent_name = self
+                            .insts
+                            .iter()
+                            .find(|i| i.inst.cfg.id == pid)
+                            .map(|i| i.inst.cfg.name.clone())
+                            .unwrap_or(pid);
+                        ui.label(egui::RichText::new(tr!("父实例")).size(FS_AUX));
+                        ui.label(
+                            egui::RichText::new(parent_name)
+                                .size(FS_AUX)
+                                .color(theme::text()),
+                        );
+                        ui.end_row();
+                    }
+
+                    ui.label(egui::RichText::new(tr!("端口")).size(FS_AUX));
                     ui.horizontal(|ui| {
                         if ui
                             .add(egui::TextEdit::singleline(&mut port).desired_width(90.0))
@@ -2019,13 +2244,13 @@ impl App {
                         }
                         ui.label(
                             egui::RichText::new(trf!("服务地址 {}", inst.url(&host)))
-                                .size(11.5)
+                                .size(FS_SMALL)
                                 .color(theme::dim()),
                         );
                     });
                     ui.end_row();
 
-                    ui.label(egui::RichText::new("Profile").size(12.5));
+                    ui.label(egui::RichText::new("Profile").size(FS_AUX));
                     ui.horizontal(|ui| {
                         let (c, v) = profile_combo(ui, "inst-profile", &profile, 150.0);
                         if c {
@@ -2036,15 +2261,14 @@ impl App {
 
                     // 版本在这里**只显示已选好的那一份**：选版本是「版本」分段的事，
                     // 两处都能改会让人不知道哪个说了算（这里也放不下版本列表）。
-                    // 状态卡上那句「改版本 →」已经指了路，这一格不再重复说明。
-                    ui.label(egui::RichText::new(tr!("DSH 版本")).size(12.5));
+                    ui.label(egui::RichText::new(tr!("DSH 版本")).size(FS_AUX));
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(version_text(
                                 inst.configured_version(),
                                 global_ver.as_deref(),
                             ))
-                            .size(13.0)
+                            .size(FS_AUX)
                             .strong()
                             .color(if inst.cfg.version.trim().is_empty() {
                                 theme::dim()
@@ -2055,20 +2279,14 @@ impl App {
                     });
                     ui.end_row();
 
-                    ui.label(egui::RichText::new(tr!("DSH 主目录")).size(12.5));
+                    ui.label(egui::RichText::new(tr!("DSH 主目录")).size(FS_AUX));
                     ui.vertical(|ui| {
+                        ui.set_max_width(field_width);
                         if is_global {
                             // 全局实例的定义就是"用默认安装目录"：不给开关也不给改
-                            ui.label(
-                                egui::RichText::new(inst.home().display().to_string())
-                                    .size(12.5)
-                                    .color(theme::text()),
-                            );
-                            ui.label(
-                                egui::RichText::new(tr!("全局实例固定使用默认 DSH 主目录"))
-                                    .size(11.5)
-                                    .color(theme::dim()),
-                            );
+                            let path = inst.home().display().to_string();
+                            ui.add(egui::Label::new(egui::RichText::new(&path).size(FS_AUX)).truncate())
+                                .on_hover_text(path);
                         } else {
                             if ui
                                 .checkbox(
@@ -2076,7 +2294,7 @@ impl App {
                                     tr!("给这个实例单独一份 DSH_HOME"),
                                 )
                                 .on_hover_text(tr!(
-                                    "开：这个实例有自己的 profile 与插件，多实例互不干扰。关：与其它实例共用 ~/.dsh"
+                                    "开：这个实例有自己的 profile 与数据目录，多实例互不干扰。关：与其它实例共用 ~/.dsh"
                                 ))
                                 .changed()
                             {
@@ -2091,7 +2309,7 @@ impl App {
                             if ui
                                 .add(
                                     egui::TextEdit::singleline(&mut home)
-                                        .desired_width(420.0)
+                                        .desired_width(field_width)
                                         .hint_text(shown),
                                 )
                                 .changed()
@@ -2107,22 +2325,12 @@ impl App {
                 self.pending_inst_act = Some((idx, InstanceAct::EditField(f, v)));
             }
 
-            ui.add_space(10.0);
-            if is_global {
-                // 全局实例不可删除：删了就没有"全局安装那一份"的对照物了
-                ui.label(
-                    egui::RichText::new(tr!(
-                        "全局实例固定存在，不能删除；它用全局安装的 DSH 与默认主目录，与其它实例完全隔离。"
-                    ))
-                    .size(12.0)
-                    .color(theme::dim()),
-                );
-            } else {
+            if !is_global {
+                ui.add_space(GAP_M);
                 ui.horizontal(|ui| {
-                    if ui
-                        .button(tr!("删除这个实例"))
+                    if btn_danger(ui, tr!("删除这个实例"))
                         .on_hover_text(tr!(
-                            "会先关掉它，只结束本启动器拉起的那棵树。它的 DSH 主目录会保留，不影响全局实例与其它实例"
+                            "将删除此实例及所有下级实例的托管目录和已装版本，无法撤销。"
                         ))
                         .clicked()
                     {
@@ -2132,15 +2340,15 @@ impl App {
             }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(GAP_M);
 
         // —— 日志 ——
         let log_path = inst.log_path();
-        let inst_name = inst.cfg.name.clone();
+        let inst_name = display_name(&inst.cfg).to_owned();
         card(ui, |ui| {
             egui::CollapsingHeader::new(
                 egui::RichText::new(trf!("{} 的运行日志", inst_name))
-                    .size(15.0)
+                    .size(FS_BODY)
                     .color(theme::text()),
             )
             .default_open(false)
@@ -2151,8 +2359,8 @@ impl App {
                 let tail = dsh::log_tail_at(&log_path, 400);
                 if tail.trim().is_empty() {
                     ui.label(
-                        egui::RichText::new(tr!("（这个实例还没有输出——先点「启动」）"))
-                            .size(12.5)
+                        egui::RichText::new(tr!("暂无输出"))
+                            .size(FS_AUX)
                             .color(theme::dim()),
                     );
                 } else {
@@ -2160,8 +2368,8 @@ impl App {
                 }
 
                 if let Some(out) = &self.last_output {
-                    ui.add_space(8.0);
-                    ui.label(egui::RichText::new(tr!("最近操作输出")).size(13.5).color(theme::dim()));
+                    ui.add_space(GAP_S);
+                    ui.label(egui::RichText::new(tr!("最近操作输出")).size(FS_AUX).color(theme::dim()));
                     log_view(ui, out, 180.0);
                 }
             });
@@ -2189,9 +2397,11 @@ impl App {
             InstanceAct::Remove => {
                 let c = self.insts.get(idx).map(|i| i.inst.cfg.clone());
                 if let Some(cfg) = c {
+                    let children = self.descendant_ids(&cfg.id).len();
                     self.pending_confirm = Some(ConfirmAction::RemoveInstance {
                         id: cfg.id,
                         name: cfg.name,
+                        children,
                     });
                 }
             }
@@ -2211,22 +2421,57 @@ impl App {
                 {
                     return;
                 }
-                let cfg = &mut self.insts[idx].inst.cfg;
-                match field {
-                    "name" => {
-                        let v = value.trim();
-                        if !v.is_empty() {
-                            cfg.name = v.to_string();
-                        }
+                // 名字/端口先对**其它实例**校验；冲突时保持原值并提示
+                if field == "name" {
+                    let v = value.trim();
+                    if v.is_empty()
+                        || v.chars().count() > 40
+                        || v.chars().any(|c| c.is_control())
+                    {
+                        self.toast = Some((
+                            tr!("实例名不能为空、最长 40 个字符、不能含控制字符").into(),
+                            true,
+                        ));
+                        return;
                     }
-                    "port" => {
-                        // 端口解析失败就原样留着（不要让输入框里的半截数字把端口改坏）
-                        if let Ok(p) = value.trim().parse::<u16>() {
-                            if p >= 1024 {
-                                cfg.port = p;
+                    if settings::Settings::is_reserved_instance_name(v) {
+                        self.toast = Some((
+                            tr!("实例名不能使用 global 或 instN 形式（会与实例 id 混淆）")
+                                .into(),
+                            true,
+                        ));
+                        return;
+                    }
+                    if self.insts.iter().enumerate().any(|(i, inst)| {
+                        i != idx
+                            && inst.inst.cfg.name.trim().to_lowercase() == v.to_lowercase()
+                    }) {
+                        self.toast = Some((trf!("实例名「{}」已被占用", v), true));
+                        return;
+                    }
+                }
+                if field == "port" {
+                    match value.trim().parse::<u16>() {
+                        Ok(p) if p >= 1024 => {
+                            if self.insts.iter().enumerate().any(|(i, inst)| {
+                                i != idx && inst.inst.cfg.port == p
+                            }) {
+                                self.toast =
+                                    Some((trf!("端口 {} 已被其它实例占用", p), true));
+                                return;
                             }
                         }
+                        _ => {
+                            self.toast =
+                                Some((tr!("端口必须是 1024~65535 的整数").into(), true));
+                            return;
+                        }
                     }
+                }
+                let cfg = &mut self.insts[idx].inst.cfg;
+                match field {
+                    "name" => cfg.name = value.trim().to_string(),
+                    "port" => cfg.port = value.trim().parse::<u16>().unwrap_or(cfg.port),
                     "profile" => cfg.profile = value.trim().to_string(),
                     "version" => cfg.version = value.trim().to_string(),
                     "home" => cfg.home = value.trim().to_string(),
@@ -2270,37 +2515,26 @@ impl App {
                 } else {
                     tr!("版本管理")
                 })
-                .size(15.0)
+                .size(FS_TITLE)
                 .strong()
                 .color(theme::text()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(tr!("刷新")).clicked() {
+                if btn_secondary(ui, tr!("刷新")).clicked() {
                     self.refresh_versions(ui.ctx());
                 }
-                ui.add_space(6.0);
-                if ui.button(tr!("源码仓库")).clicked() {
+                ui.add_space(GAP_S);
+                if btn_secondary(ui, tr!("源码仓库")).clicked() {
                     if let Err(e) = webui::open_url(config::DSH_REPO) {
                         self.toast = Some((e, true));
                     }
                 }
             });
         });
-        ui.add_space(2.0);
-        ui.label(
-            egui::RichText::new(tr!(
-                "自动从 npm 检索 @deepseek-ai/dsh 的全部版本（与 GitHub 源码仓库同一来源）。"
-            ))
-            .size(13.0)
-            .color(theme::dim()),
-        );
-        ui.add_space(10.0);
+        ui.add_space(GAP_M);
 
         if self.versions.versions.is_empty() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(egui::RichText::new(tr!("正在获取版本列表…")).size(13.0).color(theme::dim()));
-            });
+            loading_state(ui, tr!("正在获取版本列表…"));
             // 列表还没回来，但"当前用的是哪一份"已经能显示
             self.versions_current_card(ui, idx, picked_global);
             return;
@@ -2339,14 +2573,14 @@ impl App {
                     } else {
                         trf!("「{}」用哪一份", name)
                     })
-                    .size(15.0)
+                    .size(FS_BODY)
                     .strong()
                     .color(theme::text()),
                 );
-                ui.add_space(8.0);
+                ui.add_space(GAP_S);
                 ui.label(
                     egui::RichText::new(cur)
-                        .size(14.0)
+                        .size(FS_BODY)
                         .strong()
                         .color(if is_ok { theme::ok() } else { theme::warn() }),
                 );
@@ -2357,77 +2591,67 @@ impl App {
     /// 全局实例的版本页：**只管全局安装那一份**。
     fn versions_page_global(&mut self, ui: &mut egui::Ui) {
         self.versions_current_card(ui, self.sel(), true);
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(tr!(
-                "全局实例固定使用全局安装的那一份 DSH，不能改版本。这里是全局安装的管理页：\
-                 点「切换」就换掉全局那份（命令行 dsh、以及自检也跟着变）。\
-                 想让某个实例跑别的版本，去那个实例的「版本」页装——不会影响这里。"
-            ))
-            .size(12.0)
-            .color(theme::dim()),
-        );
-        ui.add_space(10.0);
+        ui.add_space(GAP_M);
 
         // 全局安装现状
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(tr!("全局安装")).size(14.0).color(theme::dim()));
-                ui.add_space(8.0);
+                ui.label(egui::RichText::new(tr!("全局安装")).size(FS_BODY).color(theme::dim()));
+                ui.add_space(GAP_S);
                 let cur = self.installed.global.clone().unwrap_or_else(|| tr!("（未检测到）").to_string());
                 let col = if self.installed.global.is_some() { theme::ok() } else { theme::warn() };
-                ui.label(egui::RichText::new(cur).size(14.0).strong().color(col));
+                ui.label(egui::RichText::new(cur).size(FS_BODY).strong().color(col));
             });
             if self.installed.global.is_none() {
-                ui.add_space(4.0);
+                ui.add_space(GAP_XS);
                 ui.label(
                     egui::RichText::new(
                         tr!("还没检测到全局安装。可以在下面选一个版本点「切换」，或手动执行 npm i -g @deepseek-ai/dsh。"),
                     )
-                    .size(12.0)
+                    .size(FS_AUX)
                     .color(theme::warn()),
                 );
             }
             if self.insts.iter().any(|i| i.inst.proc.is_some()) {
-                ui.add_space(2.0);
+                ui.add_space(GAP_XS);
                 ui.label(
                     egui::RichText::new(
                         tr!("注意：有 DSH 正在运行（由本启动器启动）。切换版本会覆盖全局安装里的文件，Windows 上可能因文件占用失败——建议先关掉它。"),
                     )
-                    .size(12.0)
+                    .size(FS_AUX)
                     .color(theme::warn()),
                 );
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(GAP_M);
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(tr!("切换到哪个全局版本"))
-                    .size(14.0)
+                    .size(FS_BODY)
                     .strong()
                     .color(theme::text()),
             );
             if let Some(t) = &self.installing {
-                ui.add_space(8.0);
+                ui.add_space(GAP_S);
                 ui.spinner();
                 ui.label(
                     egui::RichText::new(trf!("正在把全局安装切换为 {} …", t))
-                        .size(12.5)
+                        .size(FS_AUX)
                         .color(theme::warn()),
                 );
             }
             if self.uninstalling_global {
-                ui.add_space(8.0);
+                ui.add_space(GAP_S);
                 ui.spinner();
                 ui.label(
                     egui::RichText::new(tr!("正在卸载全局安装…"))
-                        .size(12.5)
+                        .size(FS_AUX)
                         .color(theme::warn()),
                 );
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(GAP_S);
 
         let current = self.installed.global.clone();
         let latest = self.versions.latest.clone();
@@ -2477,7 +2701,7 @@ impl App {
                     }
                     VersionRowAct::None => {}
                 }
-                ui.add_space(4.0);
+                ui.add_space(GAP_XS);
             }
         });
     }
@@ -2498,15 +2722,7 @@ impl App {
             .unwrap_or_default();
 
         self.versions_current_card(ui, idx, false);
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(tr!(
-                "这个实例只用自管目录里的版本；换了只影响它自己，不动全局安装、也不动别的实例。"
-            ))
-            .size(12.0)
-            .color(theme::dim()),
-        );
-        ui.add_space(10.0);
+        ui.add_space(GAP_M);
 
         let latest = self.versions.latest.clone();
         let list = self.versions.versions.clone();
@@ -2524,24 +2740,24 @@ impl App {
             // —— 已装到自管目录：点一下就用它 ——
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(tr!("已装到自管目录（点一下就用它）"))
-                        .size(14.0)
+                    egui::RichText::new(tr!("已装到自管目录"))
+                        .size(FS_BODY)
                         .strong()
                         .color(theme::ok()),
                 );
                 if let Some(t) = &self.installing_managed {
-                    ui.add_space(8.0);
+                    ui.add_space(GAP_S);
                     ui.spinner();
                     ui.label(
-                        egui::RichText::new(trf!("正在装 {} …", t)).size(12.5).color(theme::warn()),
+                        egui::RichText::new(trf!("正在装 {} …", t)).size(FS_AUX).color(theme::warn()),
                     );
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(GAP_S);
             if ready.is_empty() {
                 ui.label(
-                    egui::RichText::new(tr!("（这个实例还没有可用的版本——从下面装一个）"))
-                        .size(12.0)
+                    egui::RichText::new(tr!("还没有可用版本"))
+                        .size(FS_AUX)
                         .color(theme::warn()),
                 );
             } else {
@@ -2585,19 +2801,19 @@ impl App {
                         }
                         VersionRowAct::None => {}
                     }
-                    ui.add_space(4.0);
+                    ui.add_space(GAP_XS);
                 }
             }
 
             // —— 还没装的：装给这个实例 ——
-            ui.add_space(8.0);
+            ui.add_space(GAP_S);
             ui.label(
-                egui::RichText::new(tr!("安装新版本（装完自动切过去并启动）"))
-                    .size(14.0)
+                egui::RichText::new(tr!("安装新版本"))
+                    .size(FS_BODY)
                     .strong()
                     .color(theme::text()),
             );
-            ui.add_space(6.0);
+            ui.add_space(GAP_S);
             for v in &installable {
                 // 按钮就叫「安装」：这一页已经写明了是给哪个实例装的
                 // （标题「甲」用哪一份、分组标题也说了装给这个实例），
@@ -2610,283 +2826,25 @@ impl App {
                     self.pending_inst_act =
                         Some((idx, InstanceAct::InstallVersion(v.version.clone())));
                 }
-                ui.add_space(4.0);
+                ui.add_space(GAP_XS);
             }
         });
-    }
-
-    // ------------------------------------------------------ 插件（实例控制台分段）
-
-    /// 插件管理（实例控制台的一个分段）。操作的都是**选中实例**的 profile 与 DSH_HOME。
-    fn console_plugins(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(tr!("插件管理"))
-                    .size(15.0)
-                    .strong()
-                    .color(theme::text()),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // 刷新：本地重扫（瞬时）+ 后台重查最新版本 + 后台重抓市场（旧列表先留着）
-                if ui
-                    .button(egui::RichText::new(tr!("⟳  刷新")).size(14.0))
-                    .on_hover_text(
-                        tr!("重新扫描已装插件（profile 依赖 / bundle 层 / node_modules / pnpm 存储 / \
-                         兜底目录 / 共享目录 / dsh 自带）、重新检查它们的最新版本，\
-                         并重新抓取插件市场"),
-                    )
-                    .clicked()
-                {
-                    self.rescan_plugins();
-                    // 重扫之后包目录/版本可能变了，最新版本也要重查一遍：
-                    // 查到新版就点亮「更新」，开着"自动更新"的话会顺带自动装掉
-                    self.check_plugin_updates(ui.ctx());
-                    self.reload_market(ui.ctx());
-                }
-                if self.market_loading {
-                    ui.spinner();
-                } else if self.market_loaded {
-                    ui.label(
-                        egui::RichText::new(trf!("市场共 {} 个插件", self.market.len()))
-                            .size(12.5)
-                            .color(theme::dim()),
-                    );
-                }
-            });
-        });
-        ui.add_space(2.0);
-        ui.label(
-            egui::RichText::new(trf!("搜索并管理 DeepSeek Harness 插件（profile: {}）。启停写入 cordis.patch.yml。", self.profile()))
-            .size(13.0)
-            .color(theme::dim()),
-        );
-        ui.add_space(4.0);
-
-        // 本次扫描的途径汇总：让"这些插件是怎么进来的"一眼可见
-        let age = self
-            .plugin_scan
-            .scanned_at
-            .map(|t| t.elapsed().as_secs())
-            .map(|s| if s < 5 { tr!("刚刚").to_string() } else { trf!("{} 秒前", s) })
-            .unwrap_or_else(|| tr!("尚未扫描").to_string());
-        let roots_hover = trf!("插件是从这些地方找出来的：\n{}", if self.plugin_scan.roots.is_empty() {
-                "（没有可查的目录）".to_string()
-            } else {
-                self.plugin_scan.roots.join("\n")
-            });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(trf!("扫描途径（profile {}，{} 刷新）：", self.plugin_scan.profile, age))
-                    .size(12.0)
-                    .color(theme::dim()),
-            )
-            .on_hover_text(&roots_hover);
-            let hit: Vec<(plugins::PluginRoute, usize)> = self
-                .plugin_scan
-                .counts
-                .iter()
-                .filter(|(_, n)| *n > 0)
-                .cloned()
-                .collect();
-            if hit.is_empty() {
-                ui.label(
-                    egui::RichText::new(tr!("（一条途径都没扫到东西）"))
-                        .size(11.5)
-                        .color(theme::warn()),
-                );
-            }
-            for (route, n) in hit {
-                ui.label(
-                    egui::RichText::new(format!("{} {}", route.label(), n))
-                        .size(11.5)
-                        .color(theme::accent()),
-                )
-                .on_hover_text(route.hint());
-            }
-        });
-        ui.add_space(10.0);
-
-        // —— 待确认的动作（更新插件）：装包之前先问一句 ——
-        self.confirm_bar(ui);
-
-        // 搜索行
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.market_query)
-                    .hint_text(tr!("搜索插件名称 / 作者 / 描述…"))
-                    .desired_width(300.0),
-            );
-            if ui.button(tr!("搜索 GitHub")).clicked() {
-                let q = self.market_query.clone();
-                self.github_loading = true;
-                self.tasks.spawn(ui.ctx(), move || {
-                    TaskResult::Github(plugins::search_github(&q))
-                });
-            }
-            if self.github_loading {
-                ui.spinner();
-            }
-        });
-        ui.add_space(8.0);
-
-        // 分类：内部值仍是市场里的英文键（过滤按它比较），界面显示中文
-        let cats = [
-            "全部", "ui", "theme", "fun", "tools", "model", "usage", "session", "memory",
-            "notify", "workflow", "git", "docs", "voice", "vision", "security", "market", "github",
-        ];
-        ui.horizontal_wrapped(|ui| {
-            for c in cats {
-                let selected = self.market_category == c;
-                let label = if c == "全部" {
-                    tr!("全部").to_string()
-                } else {
-                    plugins::category_label(c)
-                };
-                if ui.selectable_label(selected, label).clicked() {
-                    self.market_category = c.to_string();
-                }
-            }
-        });
-        ui.add_space(10.0);
-
-        if let Some(b) = &self.plugin_busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(egui::RichText::new(b).size(13.0).color(theme::warn()));
-            });
-            ui.add_space(8.0);
-        }
-
-        // —— 已安装插件（用户装的，可能来自多条途径）——
-        let scan = self.plugin_scan.clone();
-        if scan.plugins.is_empty() {
-            ui.label(
-                egui::RichText::new(tr!("没有扫描到已安装的插件。"))
-                    .size(13.0)
-                    .color(theme::dim()),
-            );
-            ui.add_space(8.0);
-        } else {
-            egui::CollapsingHeader::new(
-                egui::RichText::new(trf!("已安装插件（{}）", scan.plugins.len()))
-                    .size(14.5)
-                    .strong()
-                    .color(theme::text()),
-            )
-            .default_open(true)
-            .show(ui, |ui| {
-                let ctx = ui.ctx().clone();
-                let mut actions = Vec::new();
-                // 固定"一屏 4 行"：多的靠滚轮或拖右侧滚动条气泡翻（见 scroll_rows）。
-                // 行高是上一帧实测出来的，所以换个字号/DPI 也不会把第 4 行截掉。
-                self.plugin_row_h = scroll_rows(
-                    ui,
-                    self.plugin_row_h,
-                    scan.plugins.len(),
-                    |ui| {
-                        for p in scan.plugins.iter() {
-                            // 只有确实比装的新的版本才当"可更新"
-                            let latest = self
-                                .plugin_updates
-                                .get(&p.package)
-                                .map(|s| s.as_str())
-                                .filter(|l| plugins::is_newer(l, &p.version));
-                            actions.push(installed_row(ui, p, latest));
-                        }
-                    },
-                );
-                for a in actions {
-                    self.run_installed_action(&ctx, a);
-                }
-            });
-            ui.add_space(10.0);
-        }
-
-        // 注意：「dsh 安装自带」的平台层（dsh-base / dsh-web-app 这些）**不在插件页显示**——
-        // 它们不是用户装的插件，扫描时仍然识别（途径汇总里会显示条数），只是不列出来。
-
-        // —— 扫描提示 ——
-        if !scan.warnings.is_empty() {
-            egui::CollapsingHeader::new(
-                egui::RichText::new(trf!("扫描提示（{}）", scan.warnings.len()))
-                    .size(13.5)
-                    .color(theme::warn()),
-            )
-            .default_open(false)
-            .show(ui, |ui| {
-                for w in scan.warnings.iter() {
-                    ui.label(egui::RichText::new(format!("· {}", w)).size(12.0).color(theme::dim()));
-                }
-            });
-            ui.add_space(10.0);
-        }
-
-        // —— GitHub 搜索结果 ——
-        if !self.github_results.is_empty() {
-            ui.label(
-                egui::RichText::new(trf!("GitHub 搜索结果（{}）", self.github_results.len()))
-                    .size(14.0)
-                    .strong()
-                    .color(theme::text()),
-            );
-            ui.add_space(6.0);
-            let list = self.github_results.clone();
-            let ctx = ui.ctx().clone();
-            let mut actions = Vec::new();
-            for p in list.iter() {
-                actions.push(plugin_row(ui, p));
-            }
-            for a in actions {
-                handle_row_action(self, a, &ctx);
-            }
-            ui.add_space(10.0);
-        }
-
-        // —— 市场列表 ——
-        if !self.market_loaded {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(
-                    egui::RichText::new(tr!("正在加载插件市场…")).size(14.0).color(theme::dim()),
-                );
-                if ui.button(tr!("重新加载")).clicked() {
-                    self.reload_market(ui.ctx());
-                }
-            });
-            return;
-        }
-
-        let filtered =
-            plugins::filter_local(&self.market, &self.market_query, &self.market_category);
-        ui.label(
-            egui::RichText::new(trf!("插件市场（{} 个结果）", filtered.len()))
-                .size(14.0)
-                .strong()
-                .color(theme::text()),
-        );
-        ui.add_space(6.0);
-
-        let ctx = ui.ctx().clone();
-        let mut actions = Vec::new();
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for p in filtered.iter().take(300) {
-                actions.push(plugin_row(ui, p));
-            }
-        });
-        for a in actions {
-            handle_row_action(self, a, &ctx);
-        }
     }
 
     // ------------------------------------------------------ 启动器设置
 
     /// 启动器自己的设置：**与具体实例无关**的那些。
     ///
-    /// 语言、风格、关闭行为、自动开浏览器、插件更新策略——这些是"程序怎么表现"，
-    /// 全程序一份。实例相关的（端口 / profile / 版本 / 插件）都在实例控制台里。
+    /// 语言、风格、关闭行为、自动开浏览器——这些是"程序怎么表现"，
+    /// 全程序一份。实例相关的（端口 / profile / 版本）都在实例控制台里。
     fn tab_launcher_settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading(egui::RichText::new(tr!("设置")).size(21.0).color(theme::text()));
-        ui.add_space(12.0);
+        ui.heading(
+            egui::RichText::new(tr!("设置"))
+                .size(FS_PAGE)
+                .strong()
+                .color(theme::text()),
+        );
+        ui.add_space(GAP_M);
 
         // 设置项比窗口高（尤其小窗口），套一层滚动区：滚轮 / 拖气泡都能翻到底部卡片
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -2897,12 +2855,16 @@ impl App {
             // 翻译成单一语言反而让人找不着。
             card(ui, |ui| {
                 ui.label(
-                    egui::RichText::new("语言/Language")
-                        .size(14.0)
+                    egui::RichText::new(if self.cjk_available { "语言 / Language" } else { "Language" })
+                        .size(FS_BODY)
                         .strong()
                         .color(theme::text()),
                 );
-                ui.add_space(8.0);
+                ui.add_space(GAP_S);
+                if !self.cjk_available {
+                    ui.label("English · Install a Chinese font (e.g. Noto Sans CJK) and restart to enable Chinese.");
+                    return;
+                }
                 let mut language = self.settings.language;
                 let before = language;
                 egui::ComboBox::from_id_salt("language")
@@ -2920,16 +2882,18 @@ impl App {
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(GAP_M);
 
             // 风格：浅色 / 深色（切换立即生效，并写进设置）
             card(ui, |ui| {
-                ui.label(egui::RichText::new(tr!("风格")).size(14.0).strong().color(theme::text()));
-                ui.add_space(8.0);
+                ui.label(egui::RichText::new(tr!("风格")).size(FS_BODY).strong().color(theme::text()));
+                ui.add_space(GAP_S);
                 let mut dark = self.settings.theme == ThemeMode::Dark;
                 let before = dark;
-                ui.radio_value(&mut dark, false, tr!("浅色"));
-                ui.radio_value(&mut dark, true, tr!("深色"));
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut dark, false, tr!("浅色"));
+                    ui.radio_value(&mut dark, true, tr!("深色"));
+                });
                 if dark != before {
                     self.settings.theme = if dark { ThemeMode::Dark } else { ThemeMode::Light };
                     theme::set_dark(dark);
@@ -2939,15 +2903,17 @@ impl App {
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(GAP_M);
 
             // 关闭按钮行为（✕ 是收进托盘还是直接退出）
             card(ui, |ui| {
-                ui.label(egui::RichText::new(tr!("关闭按钮行为")).size(14.0).strong().color(theme::text()));
-                ui.add_space(8.0);
-                let mut to_tray = self.settings.close_action == CloseAction::Tray;
+                ui.label(egui::RichText::new(tr!("关闭按钮行为")).size(FS_BODY).strong().color(theme::text()));
+                ui.add_space(GAP_S);
+                let mut to_tray = self.tray_ok && self.settings.close_action == CloseAction::Tray;
                 let before = to_tray;
-                ui.radio_value(&mut to_tray, true, tr!("最小化到系统托盘（后台继续运行）"));
+                ui.add_enabled_ui(self.tray_ok, |ui| {
+                    ui.radio_value(&mut to_tray, true, tr!("最小化到系统托盘（后台继续运行）"));
+                });
                 ui.radio_value(&mut to_tray, false, tr!("直接关闭（点 × 即刻退出）"));
                 if to_tray != before {
                     self.settings.close_action =
@@ -2957,16 +2923,16 @@ impl App {
                     changed = true;
                 }
                 if !self.tray_ok {
-                    ui.add_space(4.0);
+                    ui.add_space(GAP_XS);
                     ui.label(
                         egui::RichText::new(tr!("当前平台不支持系统托盘，关闭按钮将直接退出。"))
-                            .size(12.0)
+                            .size(FS_AUX)
                             .color(theme::warn()),
                     );
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(GAP_M);
 
             card(ui, |ui| {
                 let mut auto = self.settings.auto_open_browser;
@@ -2979,45 +2945,15 @@ impl App {
                 }
             });
 
-            ui.add_space(10.0);
-
-            // 插件更新策略：自动装 / 只检查、等确认
-            card(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(tr!("插件更新"))
-                        .size(14.0)
-                        .strong()
-                        .color(theme::text()),
-                );
-                ui.add_space(8.0);
-                let mut auto = self.settings.auto_update_plugins;
-                let before = auto;
-                ui.radio_value(&mut auto, false, tr!("只自动检查：发现新版本后在插件页标出来，确认后才更新"));
-                ui.radio_value(&mut auto, true, tr!("自动更新：检查到新版本就直接更新到最新版"));
-                if auto != before {
-                    self.settings.auto_update_plugins = auto;
-                    // 刚打开"自动更新"→ 允许本轮再自动跑一次
-                    if auto {
-                        self.auto_update_ran = false;
-                    }
-                    changed = true;
-                }
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(
-                        tr!("更新走的是 dsh 自己的插件命令：dsh plugin --profile <profile> add <包名>@latest（底层 pnpm）。"),
-                    )
-                    .size(12.0)
-                    .color(theme::dim()),
-                );
-            });
+            ui.add_space(GAP_M);
 
             if changed {
-                self.settings.save();
-                self.rescan_plugins();
-                // 改了插件更新策略：立刻重查一次（开着"自动更新"的话顺手把插件升掉）
-                self.check_plugin_updates(ui.ctx());
-                self.toast = Some((tr!("设置已保存").into(), false));
+                match self.settings.save() {
+                    Ok(()) => self.toast = Some((tr!("设置已保存").into(), false)),
+                    Err(e) => {
+                        self.toast = Some((trf!("设置保存失败：{}", e), true));
+                    }
+                }
             }
         });
     }
@@ -3026,21 +2962,57 @@ impl App {
 
     fn toast_bar(&mut self, ui: &mut egui::Ui) {
         let Some((msg, err)) = self.toast.clone() else { return };
-        let mut open = true;
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(&msg)
-                    .size(13.5)
-                    .strong()
-                    .color(if err { theme::err() } else { theme::ok() }),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("×").clicked() {
-                    open = false;
-                }
+        let (fg, bg) = if err {
+            (theme::err(), theme::err_soft())
+        } else {
+            (theme::ok(), theme::ok_soft())
+        };
+        let mut close = false;
+        egui::Frame::NONE
+            .fill(bg)
+            .corner_radius(10.0)
+            .stroke(egui::Stroke::new(1.0, fg.gamma_multiply(0.35)))
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let width = (ui.available_width() - 20.0 - 32.0 - 2.0 * GAP_S).max(1.0);
+                let text = ui.painter().layout(msg, egui::FontId::proportional(FS_BODY), theme::text(), width);
+                let height = text.size().y.clamp(32.0, 90.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP_S;
+                    let (icon, _) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                    let c = icon.center();
+                    let p = ui.painter();
+                    // 系统字体未必覆盖对勾符号。用矢量线条绘制，缩放后也不依赖字形。
+                    let stroke = egui::Stroke::new(2.0, fg);
+                    p.circle_stroke(c, 8.5, egui::Stroke::new(1.5, fg));
+                    if err {
+                        p.line_segment([c - egui::vec2(0.0, 4.5), c + egui::vec2(0.0, 1.0)], stroke);
+                        p.circle_filled(c + egui::vec2(0.0, 4.0), 1.1, fg);
+                    } else {
+                        p.add(egui::Shape::line(vec![
+                            c + egui::vec2(-4.5, 0.0),
+                            c + egui::vec2(-1.3, 3.2),
+                            c + egui::vec2(4.7, -3.2),
+                        ], stroke));
+                    }
+                    let size = egui::vec2(width, height);
+                    if text.size().y <= height {
+                        ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_width(width);
+                            ui.label(text);
+                        });
+                    } else {
+                        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
+                            egui::ScrollArea::vertical().id_salt("toast_message").max_height(height).show(ui, |ui| {
+                                ui.label(text);
+                            });
+                        });
+                    }
+                    close = btn_ghost(ui, "×").clicked();
+                });
             });
-        });
-        if !open {
+        if close {
             self.toast = None;
         }
     }
@@ -3049,6 +3021,9 @@ impl App {
     fn shutdown(&mut self) {
         config::log("shutting down all DSH instances");
         self.stop_all_instances();
+        // 控制通道描述文件跟着进程一起消失（Drop 里删一次，这里再兜底一次）
+        self.control.take();
+        let _ = std::fs::remove_file(config::ctl_file());
         tray::remove();
         config::log("launcher finished");
     }
@@ -3074,6 +3049,10 @@ fn log_view(ui: &mut egui::Ui, text: &str, max_height: f32) {
 
 // ------------------------------------------------------------------ 小部件
 
+fn display_name(cfg: &settings::InstanceConfig) -> &str {
+    if cfg.is_global() { tr!("全局实例") } else { &cfg.name }
+}
+
 fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::NONE
         .fill(theme::card())
@@ -3087,19 +3066,117 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
+/// 主按钮：实色底 + 白字（启动 / 确认 / 更新等主要动作）。
+fn btn_primary(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(text.into())
+                .size(FS_BODY)
+                .color(egui::Color32::WHITE),
+        )
+        .fill(theme::accent_solid())
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(8.0)
+        .min_size(egui::vec2(0.0, BTN_H_PRIMARY)),
+    )
+}
+
+/// 次要按钮：浅色底 + 1px 描边。
+fn btn_secondary(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(text.into()).size(FS_BODY).color(theme::text()),
+        )
+        .fill(theme::surface())
+        .stroke(egui::Stroke::new(1.0, theme::border()))
+        .corner_radius(8.0)
+        .min_size(egui::vec2(0.0, BTN_H)),
+    )
+}
+
+/// 危险按钮：红色实底 + 白字（删除 / 清理等不可撤销动作）。
+fn btn_danger(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(text.into())
+                .size(FS_BODY)
+                .color(egui::Color32::WHITE),
+        )
+        .fill(theme::err_solid())
+        .stroke(egui::Stroke::NONE)
+        .corner_radius(8.0)
+        .min_size(egui::vec2(0.0, BTN_H)),
+    )
+}
+
+/// 无边框文字按钮（关闭提示条等次要动作）。
+fn btn_ghost(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(text.into()).size(FS_AUX).color(theme::dim()))
+            .frame(false)
+            .min_size(egui::vec2(24.0, 24.0)),
+    )
+}
+
+/// 侧栏底部的整宽动作按钮（＋ 新建实例）：40 高、圆角 8、浅底 accent 字。
+fn sidebar_action(ui: &mut egui::Ui, label: &str) -> bool {
+    let size = egui::vec2(ui.available_width(), 40.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let bg = if resp.hovered() { theme::accent_soft() } else { theme::surface() };
+    let border =
+        if resp.hovered() { theme::accent().gamma_multiply(0.5) } else { theme::border() };
+    let p = ui.painter();
+    p.rect_filled(rect, 8.0, bg);
+    p.rect_stroke(rect, 8.0, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    p.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(FS_BODY),
+        theme::accent(),
+    );
+    resp.on_hover_text(tr!("另起一个独立的 DSH")).clicked()
+}
+
+/// 空状态：居中弱化的图标 + 一句说明。
+fn empty_state(ui: &mut egui::Ui, icon: &str, text: &str) {
+    ui.add_space(GAP_L);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            egui::RichText::new(icon)
+                .size(FS_PAGE)
+                .color(theme::dim().gamma_multiply(0.7)),
+        );
+        ui.add_space(GAP_XS);
+        ui.label(egui::RichText::new(text).size(FS_AUX).color(theme::dim()));
+    });
+    ui.add_space(GAP_L);
+}
+
+/// 加载态：居中 spinner + 弱化说明。
+fn loading_state(ui: &mut egui::Ui, text: &str) {
+    ui.add_space(GAP_L);
+    ui.vertical_centered(|ui| {
+        ui.spinner();
+        ui.add_space(GAP_S);
+        ui.label(egui::RichText::new(text).size(FS_AUX).color(theme::dim()));
+    });
+    ui.add_space(GAP_L);
+}
+
 /// 侧栏里的一项：可点、有主副标题，可选一个状态小圆点。
-///
-/// 返回是否被点击。抽出来是因为侧栏里现在有三类项（启动器设置 / 新建实例 / 每个实例），
-/// 手绘一遍容易各画各样。
 fn sidebar_item(
     ui: &mut egui::Ui,
     selected: bool,
     title: &str,
+    summary: &str,
     hint: &str,
     dot: Option<egui::Color32>,
 ) -> bool {
-    let (rect, resp) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 50.0), egui::Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), SIDEBAR_ITEM_H),
+        egui::Sense::click(),
+    );
     let hovered = resp.hovered();
     let bg = if selected {
         theme::accent_soft()
@@ -3110,14 +3187,17 @@ fn sidebar_item(
     };
     ui.painter().rect_filled(rect, 10.0, bg);
     if selected {
-        let bar =
-            egui::Rect::from_min_size(rect.min + egui::vec2(0.0, 11.0), egui::vec2(3.0, 28.0));
+        let bar = egui::Rect::from_min_size(
+            rect.min + egui::vec2(0.0, (SIDEBAR_ITEM_H - 28.0) / 2.0),
+            egui::vec2(3.0, 28.0),
+        );
         ui.painter().rect_filled(bar, 2.0, theme::accent());
     }
 
     // 状态圆点占最左边一格；没有圆点时文字往前挪，保持左边距统一
     let text_x = if let Some(col) = dot {
-        let c = rect.min + egui::vec2(20.0, 25.0);
+        let dot_y = if hint.is_empty() { SIDEBAR_ITEM_H / 2.0 } else { 20.0 };
+        let c = rect.min + egui::vec2(20.0, dot_y);
         ui.painter().circle_filled(c, 4.0, col);
         30.0
     } else {
@@ -3125,41 +3205,40 @@ fn sidebar_item(
     };
 
     let text_col = if selected { theme::accent() } else { theme::text() };
-    ui.painter().text(
-        rect.min + egui::vec2(text_x, 9.0),
-        egui::Align2::LEFT_TOP,
-        title,
-        egui::FontId::proportional(14.5),
-        text_col,
-    );
-    // 副标题可能很长（端口 + 版本 + 状态）：截断，完整内容放悬停里
-    let hint_short = truncate(hint, 22);
-    ui.painter().text(
-        rect.min + egui::vec2(text_x, 28.0),
-        egui::Align2::LEFT_TOP,
-        &hint_short,
-        egui::FontId::proportional(11.0),
-        theme::dim(),
-    );
-    resp.on_hover_text(hint).clicked()
+    // 按实际字宽省略，避免宽字符、长实例名或版本号越过侧栏。
+    let paint = |text: &str, size, color, cy: f32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            text.replace(['\n', '\r'], " "), egui::FontId::proportional(size), color,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - text_x - 9.0).max(1.0));
+        let galley = ui.painter().layout_job(job);
+        let pos = rect.min + egui::vec2(text_x, cy - galley.size().y / 2.0);
+        ui.painter().with_clip_rect(rect).galley(pos, galley, color);
+    };
+    paint(title, FS_BODY, text_col, if summary.is_empty() { rect.height() / 2.0 } else { 18.0 });
+    let resp = if summary.is_empty() { resp } else {
+        paint(summary, FS_SMALL, theme::dim(), 38.0);
+        resp.on_hover_text(format!("{title}\n{hint}"))
+    };
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// 状态药丸：淡色底 + 圆点 + 文字（顶栏用）。
 fn status_chip(ui: &mut egui::Ui, label: &str, fg: egui::Color32, bg: egui::Color32) {
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.5), fg);
-    let pad = egui::vec2(12.0, 6.0);
-    let dot = 8.0;
+        .layout_no_wrap(label.to_owned(), egui::FontId::proportional(FS_AUX), fg);
+    let pad = egui::vec2(10.0, 4.0);
+    let dot = 7.0;
     let size = egui::vec2(
         pad.x * 2.0 + dot + 7.0 + galley.size().x,
-        (pad.y * 2.0 + galley.size().y).max(30.0),
+        (pad.y * 2.0 + galley.size().y).max(28.0),
     );
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let p = ui.painter();
-    p.rect_filled(rect, egui::CornerRadius::same(15), bg);
+    p.rect_filled(rect, egui::CornerRadius::same(14), bg);
     let cy = rect.center().y;
-    p.circle_filled(egui::pos2(rect.left() + pad.x + dot / 2.0, cy), 4.0, fg);
+    p.circle_filled(egui::pos2(rect.left() + pad.x + dot / 2.0, cy), 3.5, fg);
     p.galley(
         egui::pos2(rect.left() + pad.x + dot + 7.0, cy - galley.size().y / 2.0),
         galley,
@@ -3167,31 +3246,11 @@ fn status_chip(ui: &mut egui::Ui, label: &str, fg: egui::Color32, bg: egui::Colo
     );
 }
 
-/// 已装插件一行里可发生的动作（绘制结束后统一处理，避免绘制期间可变借用 self）。
-enum InstalledAction {
-    None,
-    Uninstall(String),
-    Toggle {
-        label: String,
-        ids: Vec<String>,
-        enabled: bool,
-    },
-    /// 更新到最新版（`latest` 是查到的最新版本号，可能没查到）
-    Update {
-        package: String,
-        latest: Option<String>,
-    },
-    /// 在系统浏览器里打开这个插件的项目仓库
-    OpenRepo(String),
-}
-
 /// 需要用户点一下"确认"才会执行的动作（写在配置里的改动，先问一句）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ConfirmAction {
-    /// 把插件更新到最新版（`latest` 为空表示"更新到最新"，版本号未知）
-    Update { package: String, latest: Option<String> },
     /// 删掉一个实例（含它磁盘上的 DSH_HOME 与已装版本）。按 id 记，避免下标错位。
-    RemoveInstance { id: String, name: String },
+    RemoveInstance { id: String, name: String, children: usize },
     /// 卸载全局安装（所有自建实例都不受影响）。
     UninstallGlobal,
     /// 卸载某个实例自己装的某个版本（只删那一份，不动它的 DSH_HOME、不动别的实例）。
@@ -3202,18 +3261,20 @@ impl ConfirmAction {
     /// 确认条上的一句话。
     fn question(&self) -> String {
         match self {
-            Self::Update { package, latest: Some(v) } => {
-                trf!("把 {} 更新到最新版 {}？", package, v)
-            }
-            Self::Update { package, latest: None } => {
-                trf!("把 {} 更新到最新版？", package)
-            }
             // 说清楚"要删掉什么"、以及删在哪儿：不可逆的操作不能只写"确定删除？"
-            Self::RemoveInstance { id, name } => trf!(
-                "删除实例「{}」？会一并删掉 {}（它的 DSH 主目录与它自己装的 DSH 版本），不可撤销。",
-                name,
-                config::instance_dir(id).display()
-            ),
+            Self::RemoveInstance { id, name, children } => {
+                let extra = if *children > 0 {
+                    trf!(" 它还有 {} 个子实例，会一并删除。", children)
+                } else {
+                    String::new()
+                };
+                trf!(
+                    "删除实例「{}」？会一并删掉 {}（它的 DSH 主目录与它自己装的 DSH 版本），不可撤销。{}",
+                    name,
+                    config::instance_dir(id).display(),
+                    extra
+                )
+            }
             // 全局版本在界面渲染时已经查过一次（`installed`），这里直接用缓存，
             // 不在画确认框的时候再去读磁盘
             Self::UninstallGlobal => trf!(
@@ -3234,7 +3295,6 @@ impl ConfirmAction {
     /// 确认按钮上的字。
     fn ok_label(&self) -> &'static str {
         match self {
-            Self::Update { .. } => tr!("确认更新"),
             Self::RemoveInstance { .. } => tr!("删除"),
             Self::UninstallGlobal | Self::UninstallInstanceVersion { .. } => tr!("卸载"),
         }
@@ -3242,289 +3302,13 @@ impl ConfirmAction {
 
     /// 是不是"会丢数据"的动作（按钮用警示色，让人先看一眼再点）。
     fn is_destructive(&self) -> bool {
-        !matches!(self, Self::Update { .. })
-    }
-}
-
-/// 已安装插件一屏显示的行数：超出的靠滚轮 / 拖动滚动条气泡翻。
-const PLUGIN_ROWS_VISIBLE: f32 = 4.0;
-/// 首次绘制时先按这个行高算可视高度，之后用实测值（见 `scroll_rows` 的返回值）。
-const PLUGIN_ROW_H_FALLBACK: f32 = 74.0;
-/// 一行内容的最小高度（按钮行 + id 行）：矮了就把行撑到这个高度，行高才稳定。
-const PLUGIN_ROW_CONTENT_H: f32 = 52.0;
-
-/// 把一组插件行装进"固定 N 行高"的滚动区。
-///
-/// - **滚轮**：`ScrollArea` 自带；指针停在列表上时滚的是这个列表（不会带着整页跑）
-/// - **拖动气泡**：滚动条**沿用全局默认样式**（egui 的悬浮气泡，和运行日志、插件市场
-///   那几处一模一样），不在这里改 `spacing.scroll`——风格要统一；气泡本身可以按住拖
-/// - 行数不足 N 行时按内容收缩，不占空位
-///
-/// 返回**实测的每行高度**（内容总高 ÷ 行数）：字号、DPI、字体回退变了也不会算错，
-/// 调用方把它存下来，下一帧就能用"正好 4 行"的高度。
-fn scroll_rows(
-    ui: &mut egui::Ui,
-    row_h: f32,
-    count: usize,
-    add: impl FnOnce(&mut egui::Ui),
-) -> f32 {
-    let out = egui::ScrollArea::vertical()
-        .max_height(PLUGIN_ROWS_VISIBLE * row_h.max(1.0))
-        .auto_shrink([false, true])
-        .show(ui, add);
-    if count > 0 && out.content_size.y > 0.0 {
-        out.content_size.y / count as f32
-    } else {
-        row_h
-    }
-}
-
-/// 途径标签的配色：登记过的用绿，需要留意的用黄。
-fn route_color(r: PluginRoute) -> egui::Color32 {
-    match r {
-        PluginRoute::Dependency => theme::ok(),
-        PluginRoute::BundleLayer | PluginRoute::SharedModules => theme::accent(),
-        PluginRoute::Installation => theme::dim(),
-        _ => theme::warn(),
-    }
-}
-
-/// 已装插件的一行：包名 + 版本 + 途径标签 + id 行 + 更新/启停/卸载。
-///
-/// 行高被 `PLUGIN_ROW_CONTENT_H` 固定住（id 行截断成一行），否则字号或长包名一变，
-/// "一屏正好 4 行"就算不准。
-///
-/// `latest`：后台查到的最新版本，且确实比装的新——有值时按钮变成「更新 <版本>」，
-/// 版本号旁边也会显示 `已装 → 最新`。
-fn installed_row(
-    ui: &mut egui::Ui,
-    p: &InstalledPlugin,
-    latest: Option<&str>,
-) -> InstalledAction {
-    let mut action = InstalledAction::None;
-    egui::Frame::NONE
-        .fill(theme::card())
-        .corner_radius(8.0)
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .stroke(egui::Stroke::new(1.0, theme::border()))
-        .show(ui, |ui| {
-            // 行内两行文字挨紧一点，行高才好预测
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.set_min_height(PLUGIN_ROW_CONTENT_H);
-            ui.horizontal(|ui| {
-                let name = ui.label(
-                    egui::RichText::new(&p.package)
-                        .size(14.0)
-                        .strong()
-                        .color(if p.enabled { theme::text() } else { theme::dim() }),
-                );
-                if let Some(dir) = &p.dir {
-                    name.on_hover_text(dir.display().to_string());
-                }
-                match (p.version.is_empty(), latest) {
-                    (false, Some(v)) => {
-                        ui.label(
-                            egui::RichText::new(format!("{} → {}", p.version, v))
-                                .size(12.0)
-                                .strong()
-                                .color(theme::ok()),
-                        )
-                        .on_hover_text(tr!("已装版本 → npm 上的最新版本"));
-                    }
-                    (false, None) => {
-                        ui.label(egui::RichText::new(&p.version).size(12.0).color(theme::dim()));
-                    }
-                    _ => {}
-                }
-                // 途径标签：最多显示两个，其余折成 "+N"，悬停看完整解释
-                for r in p.routes.iter().take(2) {
-                    ui.label(egui::RichText::new(r.label()).size(11.5).color(route_color(*r)))
-                        .on_hover_text(r.hint());
-                }
-                if p.routes.len() > 2 {
-                    ui.label(
-                        egui::RichText::new(format!("+{}", p.routes.len() - 2))
-                            .size(11.0)
-                            .color(theme::dim()),
-                    )
-                    .on_hover_text(p.route_detail());
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // 自带层不给"卸载"：那是 dsh 安装自己的依赖，删了会把平台拆坏
-                    let removable = p.origin == PluginOrigin::Profile;
-                    if removable && ui.button(tr!("卸载")).clicked() {
-                        action = InstalledAction::Uninstall(p.package.clone());
-                    }
-                    if !p.ids.is_empty() {
-                        let label = if p.enabled { tr!("禁用") } else { tr!("启用") };
-                        if ui.button(label).clicked() {
-                            action = InstalledAction::Toggle {
-                                label: p.package.clone(),
-                                ids: p.ids.clone(),
-                                enabled: !p.enabled,
-                            };
-                        }
-                    }
-                    // 更新按钮：查到新版才可点，否则置灰并说明原因
-                    let (enabled_btn, hint) = match latest {
-                        Some(v) => (true, trf!("更新到 {}", v)),
-                        None if p.version.is_empty() => {
-                            (false, tr!("读不到已装版本，无法判断是否有新版").to_string())
-                        }
-                        None => (
-                            false,
-                            tr!("已是最新，或这个包不是从 npm 装的（GitHub / 本地路径）——查不到新版")
-                                .to_string(),
-                        ),
-                    };
-                    let label = match latest {
-                        Some(v) => trf!("更新 {}", v),
-                        None => tr!("更新").to_string(),
-                    };
-                    let btn = egui::Button::new(
-                        egui::RichText::new(label)
-                            .size(14.0)
-                            .color(if enabled_btn { egui::Color32::WHITE } else { theme::dim() }),
-                    )
-                    .fill(if enabled_btn { theme::accent_solid() } else { theme::surface() })
-                    .stroke(egui::Stroke::NONE);
-                    if ui
-                        .add_enabled(enabled_btn, btn)
-                        .on_hover_text(hint.clone())
-                        .on_disabled_hover_text(hint)
-                        .clicked()
-                    {
-                        action = InstalledAction::Update {
-                            package: p.package.clone(),
-                            latest: latest.map(|s| s.to_string()),
-                        };
-                    }
-                    // 仓库按钮：地址来自包自己的 package.json（npm 包回落 npm 页面）；
-                    // 取不到地址（GitHub / 本地路径装的）就不给按钮，免得点了打不开
-                    if let Some(repo) = &p.repo {
-                        if ui
-                            .button(tr!("仓库"))
-                            .on_hover_text(trf!("在浏览器打开 {} 的项目仓库：\n{}", p.package, repo))
-                            .clicked()
-                        {
-                            action = InstalledAction::OpenRepo(repo.clone());
-                        }
-                    }
-                });
-            });
-            let warn = p.ids.is_empty();
-            // 截断成一行（完整内容在悬停里）：id 多的时候换行会把行高顶开
-            let line = ui.add(
-                egui::Label::new(
-                    egui::RichText::new(p.id_line())
-                        .size(12.5)
-                        .color(if warn { theme::warn() } else { theme::dim() }),
-                )
-                .truncate(),
-            );
-            line.on_hover_text(match &p.dir {
-                Some(dir) => format!("{}\n{}", p.id_line(), dir.display()),
-                None => p.id_line(),
-            });
-        });
-    ui.add_space(4.0);
-    action
-}
-
-/// 插件市场一行里可发生的动作。
-enum RowAction {
-    None,
-    Install(PluginInfo),
-    OpenRepo(String),
-}
-
-/// 插件市场的一行。返回用户动作，由调用方在绘制结束后处理
-/// （避免在绘制期间同时可变借用 self 与 ui）。
-fn plugin_row(ui: &mut egui::Ui, p: &PluginInfo) -> RowAction {
-    let mut action = RowAction::None;
-    egui::Frame::NONE
-        .fill(theme::card())
-        .corner_radius(8.0)
-        .inner_margin(egui::Margin::symmetric(12, 8))
-        .stroke(egui::Stroke::new(1.0, theme::border()))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    // 右侧要放「仓库 / 安装」两个按钮，先给它们留出宽度，
-                    // 否则描述文字会被按钮压住
-                    let reserve = if p.url.is_empty() { 72.0 } else { 132.0 };
-                    ui.set_max_width((ui.available_width() - reserve).max(160.0));
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(&p.name).size(14.0).strong().color(theme::text()),
-                        );
-                        if !p.owner.is_empty() {
-                            ui.label(
-                                egui::RichText::new(format!("@{}", p.owner))
-                                    .size(12.0)
-                                    .color(theme::dim()),
-                            );
-                        }
-                        if !p.category.is_empty() {
-                            ui.label(
-                                egui::RichText::new(plugins::category_label(&p.category))
-                                    .size(11.5)
-                                    .color(theme::accent()),
-                            );
-                        }
-                        if p.stars > 0 {
-                            ui.label(
-                                egui::RichText::new(format!("★ {}", p.stars))
-                                    .size(11.5)
-                                    .color(theme::warn()),
-                            );
-                        }
-                        if !p.npm.is_empty() {
-                            ui.label(egui::RichText::new("npm").size(11.5).color(theme::ok()));
-                        }
-                    });
-                    let desc = if !p.description_zh.is_empty() {
-                        p.description_zh.clone()
-                    } else {
-                        p.description.clone()
-                    };
-                    if !desc.is_empty() {
-                        ui.label(
-                            egui::RichText::new(truncate(&desc, 140)).size(12.5).color(theme::dim()),
-                        );
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(tr!("安装")).clicked() {
-                        action = RowAction::Install(p.clone());
-                    }
-                    if !p.url.is_empty() && ui.button(tr!("仓库")).clicked() {
-                        action = RowAction::OpenRepo(p.url.clone());
-                    }
-                });
-            });
-        });
-    ui.add_space(4.0);
-    action
-}
-
-/// 处理插件行的动作。
-fn handle_row_action(app: &mut App, act: RowAction, ctx: &egui::Context) {
-    match act {
-        RowAction::None => {}
-        RowAction::Install(p) => app.install_plugin(ctx, p),
-        RowAction::OpenRepo(url) => {
-            if let Err(e) = webui::open_url(&url) {
-                app.toast = Some((e, true));
-            }
-        }
+        true
     }
 }
 
 /// 实例控制台里能发生的动作。
 ///
-/// 由各个分段（概览 / 版本 / 插件）在绘制时**记下来**，绘制结束后统一执行——
+/// 由各个分段（概览 / 版本）在绘制时**记下来**，绘制结束后统一执行——
 /// 绘制期间已经可变借用了 `self`，当场改会打架。
 enum InstanceAct {
     Start,
@@ -3650,13 +3434,13 @@ fn version_row(
             ui.horizontal(|ui| {
                 let mut title = v.version.clone();
                 if v.version == latest {
-                    title.push_str("   ★ latest");
+                    title.push_str(tr!("   [最新]"));
                 }
                 if !v.tag.is_empty() && v.tag != "latest" {
                     title.push_str(&format!("   [{}]", v.tag));
                 }
                 ui.label(
-                    egui::RichText::new(title).size(14.0).color(if note.is_some() {
+                    egui::RichText::new(title).size(FS_BODY).color(if note.is_some() {
                         theme::ok()
                     } else {
                         theme::text()
@@ -3664,28 +3448,29 @@ fn version_row(
                 );
                 if !v.published.is_empty() {
                     let d = v.published.split('T').next().unwrap_or("");
-                    ui.label(egui::RichText::new(d).size(12.0).color(theme::dim()));
+                    ui.label(egui::RichText::new(d).size(FS_AUX).color(theme::dim()));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if let Some((label, hint)) = primary {
-                        if ui.button(label).on_hover_text(hint).clicked() {
+                        if btn_primary(ui, label).on_hover_text(hint).clicked() {
                             act = VersionRowAct::Primary;
                         }
                     }
                     if let Some((label, hint)) = secondary {
                         let b = if has_primary {
-                            ui.button(label)
+                            btn_secondary(ui, label)
                         } else {
-                            // 唯一的操作不该用小号"次要"样式
-                            ui.button(egui::RichText::new(label).size(14.0))
+                            // 唯一的操作就是它（当前版本上的「卸载」）：用危险样式，
+                            // 别让唯一的按钮看着像不可点
+                            btn_danger(ui, label)
                         };
                         if b.on_hover_text(hint).clicked() {
                             act = VersionRowAct::Secondary;
                         }
                     }
                     if let Some(n) = note {
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new(n).size(12.5).color(theme::ok()));
+                        ui.add_space(GAP_S);
+                        ui.label(egui::RichText::new(n).size(FS_AUX).color(theme::ok()));
                     }
                 });
             });
@@ -3699,14 +3484,6 @@ enum VersionRowAct {
     None,
     Primary,
     Secondary,
-}
-
-fn truncate(s: &str, n: usize) -> String {
-    let mut out: String = s.chars().take(n).collect();
-    if s.chars().count() > n {
-        out.push('…');
-    }
-    out
 }
 
 fn fmt_dur(secs: u64) -> String {
