@@ -91,11 +91,129 @@ const SIDEBAR_ITEM_H: f32 = 56.0;
 
 /// 后台任务结果。
 enum TaskResult {
-    Versions(Result<VersionList, String>),
+    /// 版本列表刷新结果：`seq` 用来丢弃乱序/过期的旧结果
+    Versions { seq: u64, result: Result<VersionList, String> },
     /// 把某个版本装到自管目录的结果：(版本, 结果)
     VersionReady(String, Result<String, String>),
     /// 通用操作结果：(标题, 结果)
     Op(String, Result<String, String>),
+}
+
+/// 一次版本列表刷新请求。`seq` 单调递增，用来丢弃乱序/过期的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VersionsRequest {
+    seq: u64,
+    manual: bool,
+}
+
+/// 最近一次完成的版本列表刷新结果（页面状态行与提示用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VersionsOutcome {
+    Ok { count: usize, changed: bool, manual: bool },
+    Err { message: String, manual: bool },
+}
+
+/// 版本列表刷新状态机：
+/// * 启动/自动刷新不重复发；
+/// * 手动刷新在途时忽略重复点击，但可以取代还在途的启动刷新；
+/// * 结果按请求序号校验，旧结果晚到也不会覆盖新结果。
+#[derive(Debug, Default)]
+struct VersionsRefresh {
+    next_seq: u64,
+    loading: Option<VersionsRequest>,
+    last: Option<VersionsOutcome>,
+}
+
+impl VersionsRefresh {
+    /// 发起请求并返回序号；`None` 表示不该重复发（同类请求在途）。
+    fn begin(&mut self, manual: bool) -> Option<u64> {
+        if let Some(req) = self.loading {
+            if !manual || req.manual {
+                return None;
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        self.loading = Some(VersionsRequest { seq, manual });
+        Some(seq)
+    }
+
+    /// 这个序号是否仍是当前在途请求；过期/乱序结果返回 `None`。
+    fn current_request(&self, seq: u64) -> Option<VersionsRequest> {
+        self.loading.filter(|req| req.seq == seq)
+    }
+
+    fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    fn is_manual_loading(&self) -> bool {
+        self.loading.is_some_and(|req| req.manual)
+    }
+
+    /// 收下当前请求的结果：清掉 loading、记录 last；过期结果返回 `None` 且不改状态。
+    fn settle(&mut self, seq: u64, outcome: VersionsOutcome) -> Option<VersionsOutcome> {
+        self.current_request(seq)?;
+        self.loading = None;
+        self.last = Some(outcome.clone());
+        Some(outcome)
+    }
+}
+
+/// 刷新成功的提示文案：有变化与无变化都要给用户明确反馈。
+fn versions_refresh_ok_text(count: usize, changed: bool) -> String {
+    if changed {
+        trf!("版本列表已更新（共 {} 个版本）", count)
+    } else {
+        trf!("刷新完成，版本列表无变化（共 {} 个版本）", count)
+    }
+}
+
+/// 把一次版本列表刷新结果落到状态里，返回需要显示的 toast `(文案, 是否错误)`。
+///
+/// * 成功且非空：替换列表；手动刷新给出「已更新 / 无变化」提示；
+/// * 失败或空列表：**保留旧列表**，手动刷新（或当前还没有任何列表）时给错误提示；
+///   有缓存时的启动刷新失败只在页面状态行显示，不弹 toast；
+/// * 过期/乱序结果（序号不是当前请求）：直接忽略。
+fn apply_versions_result(
+    versions: &mut VersionList,
+    refresh: &mut VersionsRefresh,
+    seq: u64,
+    result: Result<VersionList, String>,
+) -> Option<(String, bool)> {
+    let request = refresh.current_request(seq)?;
+    let manual = request.manual;
+    let outcome = match result {
+        Ok(list) if !list.versions.is_empty() => {
+            let count = list.versions.len();
+            let changed = !versions::same_list(versions, &list);
+            *versions = list;
+            VersionsOutcome::Ok { count, changed, manual }
+        }
+        // 防御：底层已把空列表当错误，这里再兜一层，绝不让空结果覆盖旧列表或停在加载态
+        Ok(_) => VersionsOutcome::Err {
+            message: tr!("npm registry 没有返回任何版本").to_string(),
+            manual,
+        },
+        Err(message) => VersionsOutcome::Err { message, manual },
+    };
+    let outcome = refresh.settle(seq, outcome)?;
+    match outcome {
+        VersionsOutcome::Ok { count, changed, manual } => {
+            if manual {
+                Some((versions_refresh_ok_text(count, changed), false))
+            } else {
+                None
+            }
+        }
+        VersionsOutcome::Err { message, manual } => {
+            if manual || versions.versions.is_empty() {
+                Some((trf!("版本列表获取失败：{}", message), true))
+            } else {
+                None
+            }
+        }
+    }
 }
 
 /// 后台任务句柄。
@@ -173,7 +291,8 @@ pub struct App {
 
     /// 版本页
     versions: VersionList,
-    versions_fetched: bool,
+    /// 版本列表刷新的请求状态（加载中 / 最近一次结果）
+    versions_refresh: VersionsRefresh,
     installed: Installed,
     /// 正在安装的版本（显示进度）
     installing: Option<String>,
@@ -251,7 +370,7 @@ impl App {
             pending_uninstall: None,
             uninstalling_global: false,
             versions: VersionList::default(),
-            versions_fetched: false,
+            versions_refresh: VersionsRefresh::default(),
             installed: Installed::default(),
             installing: None,
             pending_confirm: None,
@@ -266,10 +385,9 @@ impl App {
             last_ephemeral_check: std::time::Instant::now(),
         };
 
-        // 启动即用缓存秒开，再后台刷新
+        // 启动即用缓存秒开，再后台刷新（失败只影响状态行，旧列表保留）
         if let Some(c) = versions::load_cache() {
             app.versions = c;
-            app.versions_fetched = true;
         }
         app.installed = versions::installed();
         // 版本是按实例分开的，这里不预扫；进「版本」页时按选中实例现扫（见 console_versions）
@@ -869,9 +987,35 @@ impl App {
         });
     }
 
+    /// 启动时拉取版本列表：已有请求在途就不重复发（避免启动刷新叠加）。
     fn refresh_versions(&mut self, ctx: &egui::Context) {
         self.installed = versions::installed();
-        self.tasks.spawn(ctx, || TaskResult::Versions(versions::fetch_remote()));
+        let Some(seq) = self.versions_refresh.begin(false) else {
+            return;
+        };
+        self.tasks.spawn(ctx, move || TaskResult::Versions {
+            seq,
+            result: versions::fetch_remote(),
+        });
+    }
+
+    /// 手动点「刷新」：重新读本地安装（全局安装 + 当前实例自管版本）并拉远端列表。
+    ///
+    /// 手动刷新进行中时忽略重复点击（按钮同时置灰）；启动刷新还在途时允许取代它，
+    /// 旧请求的结果到达后按序号丢弃，避免乱序覆盖新结果。
+    fn manual_refresh_versions(&mut self, ctx: &egui::Context) {
+        self.installed = versions::installed();
+        let idx = self.sel();
+        if let Some(i) = self.insts.get(idx) {
+            self.managed_versions = dsh::managed_versions(&i.inst.cfg.id);
+        }
+        let Some(seq) = self.versions_refresh.begin(true) else {
+            return;
+        };
+        self.tasks.spawn(ctx, move || TaskResult::Versions {
+            seq,
+            result: versions::fetch_remote(),
+        });
     }
 
 
@@ -1042,13 +1186,22 @@ impl App {
         while let Ok(r) = self.tasks.rx.try_recv() {
             self.tasks.inflight = self.tasks.inflight.saturating_sub(1);
             match r {
-                TaskResult::Versions(Ok(list)) => {
-                    self.versions = list;
-                    self.versions_fetched = true;
-                }
-                TaskResult::Versions(Err(e)) => {
-                    if !self.versions_fetched {
-                        self.toast = Some((trf!("版本列表获取失败：{}", e), true));
+                TaskResult::Versions { seq, result } => {
+                    // 只有仍在等待的非空响应可以落盘，避免过期启动请求污染下次启动。
+                    if self.versions_refresh.current_request(seq).is_some() {
+                        if let Ok(list) = &result {
+                            if !list.versions.is_empty() {
+                                versions::save_cache(list);
+                            }
+                        }
+                    }
+                    if let Some((msg, err)) = apply_versions_result(
+                        &mut self.versions,
+                        &mut self.versions_refresh,
+                        seq,
+                        result,
+                    ) {
+                        self.toast = Some((msg, err));
                     }
                 }
                 TaskResult::VersionReady(ver, res) => {
@@ -2512,6 +2665,7 @@ impl App {
         let picked_global = self.insts.get(idx).map(|i| i.inst.cfg.is_global()).unwrap_or(false);
 
         // 页头：标题 + 刷新 / 源码仓库
+        let manual_loading = self.versions_refresh.is_manual_loading();
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(if picked_global {
@@ -2524,8 +2678,9 @@ impl App {
                 .color(theme::text()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if btn_secondary(ui, tr!("刷新")).clicked() {
-                    self.refresh_versions(ui.ctx());
+                let label = if manual_loading { tr!("刷新中…") } else { tr!("刷新") };
+                if btn_secondary_enabled(ui, label, !manual_loading).clicked() {
+                    self.manual_refresh_versions(ui.ctx());
                 }
                 ui.add_space(GAP_S);
                 if btn_secondary(ui, tr!("源码仓库")).clicked() {
@@ -2535,11 +2690,36 @@ impl App {
                 }
             });
         });
+        // 刷新状态行：加载中 / 最近一次成功（含无变化）/ 失败（保留旧列表，可重试）
+        if !self.versions.versions.is_empty() && self.versions_refresh_status(ui) {
+            ui.add_space(GAP_S);
+        }
         ui.add_space(GAP_M);
 
         if self.versions.versions.is_empty() {
-            loading_state(ui, tr!("正在获取版本列表…"));
-            // 列表还没回来，但"当前用的是哪一份"已经能显示
+            if self.versions_refresh.is_loading() {
+                loading_state(ui, tr!("正在获取版本列表…"));
+            } else if let Some(VersionsOutcome::Err { message, .. }) =
+                self.versions_refresh.last.as_ref()
+            {
+                // 失败态：不再一直转圈；明确报错并提示可重试（旧列表为空时也保留当前版本卡片）
+                card(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(trf!("版本列表获取失败：{}", message))
+                            .size(FS_AUX)
+                            .color(theme::err()),
+                    );
+                    ui.add_space(GAP_XS);
+                    ui.label(
+                        egui::RichText::new(tr!("点上方「刷新」重试"))
+                            .size(FS_AUX)
+                            .color(theme::dim()),
+                    );
+                });
+            } else {
+                empty_state(ui, "○", tr!("还没有可用版本"));
+            }
+            // 列表还没回来/失败时，"当前用的是哪一份"已经能显示
             self.versions_current_card(ui, idx, picked_global);
             return;
         }
@@ -2548,6 +2728,41 @@ impl App {
             self.versions_page_global(ui);
         } else {
             self.versions_page_instance(ui, idx);
+        }
+    }
+
+    /// 版本页的刷新状态行（加载中 / 最近一次成功或失败）。返回是否画了内容。
+    fn versions_refresh_status(&self, ui: &mut egui::Ui) -> bool {
+        if self.versions_refresh.is_loading() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    egui::RichText::new(tr!("正在刷新版本列表…"))
+                        .size(FS_AUX)
+                        .color(theme::dim()),
+                );
+            });
+            return true;
+        }
+        match self.versions_refresh.last.as_ref() {
+            Some(VersionsOutcome::Ok { count, changed, .. }) => {
+                ui.label(
+                    egui::RichText::new(versions_refresh_ok_text(*count, *changed))
+                        .size(FS_AUX)
+                        .color(theme::ok()),
+                );
+                true
+            }
+            Some(VersionsOutcome::Err { message, .. }) => {
+                ui.label(
+                    egui::RichText::new(tr!("版本列表刷新失败，点「刷新」重试"))
+                        .size(FS_AUX)
+                        .color(theme::err()),
+                )
+                .on_hover_text(message.clone());
+                true
+            }
+            None => false,
         }
     }
 
@@ -3063,14 +3278,23 @@ fn btn_primary(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
 
 /// 次要按钮：浅色底 + 1px 描边。
 fn btn_secondary(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
-    ui.add(
-        egui::Button::new(
-            egui::RichText::new(text.into()).size(FS_BODY).color(theme::text()),
-        )
-        .fill(theme::surface())
-        .stroke(egui::Stroke::new(1.0, theme::border()))
-        .corner_radius(8.0)
-        .min_size(egui::vec2(0.0, BTN_H)),
+    btn_secondary_enabled(ui, text, true)
+}
+
+/// 次要按钮（可禁用）：刷新进行中时置灰，避免重复点击。
+fn btn_secondary_enabled(
+    ui: &mut egui::Ui,
+    text: impl Into<String>,
+    enabled: bool,
+) -> egui::Response {
+    let color = if enabled { theme::text() } else { theme::dim() };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(egui::RichText::new(text.into()).size(FS_BODY).color(color))
+            .fill(theme::surface())
+            .stroke(egui::Stroke::new(1.0, theme::border()))
+            .corner_radius(8.0)
+            .min_size(egui::vec2(0.0, BTN_H)),
     )
 }
 
@@ -3540,5 +3764,204 @@ mod tests {
 
         // 前后空白不该漏进显示
         assert_eq!(version_text("  0.1.6  ", Some("0.1.7")), "0.1.6");
+    }
+
+    fn test_list(items: &[&str]) -> VersionList {
+        VersionList {
+            versions: items
+                .iter()
+                .map(|v| versions::VersionInfo {
+                    version: (*v).to_string(),
+                    tag: String::new(),
+                    published: String::new(),
+                })
+                .collect(),
+            latest: items.first().copied().unwrap_or("").to_string(),
+            tags: Vec::new(),
+            fetched_at: 0,
+        }
+    }
+
+    #[test]
+    fn versions_refresh_dedupes_and_drops_out_of_order_results() {
+        let mut refresh = VersionsRefresh::default();
+        let startup = refresh.begin(false).expect("首次启动刷新应发出");
+        assert!(refresh.begin(false).is_none(), "启动刷新在途时不应重复发");
+        assert!(refresh.is_loading());
+
+        // 手动刷新可以取代还在途的启动刷新
+        let manual = refresh.begin(true).expect("手动刷新应能取代启动刷新");
+        assert_ne!(manual, startup);
+        assert!(refresh.begin(true).is_none(), "手动刷新在途时重复点击不重发");
+        assert!(refresh.is_manual_loading());
+
+        // 旧的启动结果晚到：不能清加载态、不能改状态
+        assert!(refresh.current_request(startup).is_none());
+        assert!(refresh
+            .settle(
+                startup,
+                VersionsOutcome::Ok { count: 1, changed: true, manual: false }
+            )
+            .is_none());
+        assert!(refresh.is_manual_loading());
+        assert!(refresh.last.is_none());
+
+        // 当前手动结果生效
+        let done = refresh
+            .settle(
+                manual,
+                VersionsOutcome::Ok { count: 2, changed: false, manual: true },
+            )
+            .expect("当前请求应生效");
+        assert!(matches!(done, VersionsOutcome::Ok { manual: true, .. }));
+        assert!(!refresh.is_loading());
+
+        // 完成之后才到的旧结果同样丢弃
+        assert!(refresh
+            .settle(
+                startup,
+                VersionsOutcome::Err { message: "late".into(), manual: false }
+            )
+            .is_none());
+        assert!(matches!(refresh.last, Some(VersionsOutcome::Ok { .. })));
+
+        // 空闲后再次手动刷新可以发新请求
+        let next = refresh.begin(true).expect("空闲后应能再次刷新");
+        assert!(next > manual);
+    }
+
+    #[test]
+    fn manual_refresh_reports_success_and_keeps_list_on_failure() {
+        let _guard = i18n::TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = if i18n::is_en() { Lang::En } else { Lang::Zh };
+        i18n::set(Lang::Zh);
+
+        let mut list = test_list(&["0.2.0", "0.1.0"]);
+        let mut refresh = VersionsRefresh::default();
+
+        // 手动刷新、列表无变化：要给出成功反馈（无变化）
+        let seq = refresh.begin(true).unwrap();
+        let (msg, err) = apply_versions_result(
+            &mut list,
+            &mut refresh,
+            seq,
+            Ok(test_list(&["0.2.0", "0.1.0"])),
+        )
+        .expect("手动刷新成功应有提示");
+        assert!(!err);
+        assert!(msg.contains("无变化"), "{msg}");
+        assert!(matches!(
+            refresh.last,
+            Some(VersionsOutcome::Ok { changed: false, manual: true, .. })
+        ));
+
+        // 手动刷新、列表变化：替换列表并提示已更新
+        let seq = refresh.begin(true).unwrap();
+        let (msg2, err2) = apply_versions_result(
+            &mut list,
+            &mut refresh,
+            seq,
+            Ok(test_list(&["0.3.0", "0.2.0"])),
+        )
+        .expect("手动刷新成功应有提示");
+        assert!(!err2);
+        assert!(msg2.contains("已更新"), "{msg2}");
+        assert_eq!(list.latest, "0.3.0");
+
+        // 手动刷新失败：保留旧列表，给错误提示，并且可以再次重试
+        let seq = refresh.begin(true).unwrap();
+        let (msg3, err3) =
+            apply_versions_result(&mut list, &mut refresh, seq, Err("network down".into()))
+                .expect("手动刷新失败应有提示");
+        assert!(err3);
+        assert!(msg3.contains("network down"), "{msg3}");
+        assert_eq!(list.latest, "0.3.0", "失败不能清掉旧列表");
+        assert!(!refresh.is_loading());
+
+        let retry = refresh.begin(true).expect("失败后应允许重试");
+        let (_, retry_err) = apply_versions_result(
+            &mut list,
+            &mut refresh,
+            retry,
+            Ok(test_list(&["0.3.0", "0.2.0"])),
+        )
+        .expect("重试成功应有提示");
+        assert!(!retry_err);
+
+        // 空列表响应按失败处理：旧列表保留
+        let seq = refresh.begin(true).unwrap();
+        let (_, err4) =
+            apply_versions_result(&mut list, &mut refresh, seq, Ok(VersionList::default()))
+                .expect("空列表应报错");
+        assert!(err4);
+        assert_eq!(list.latest, "0.3.0");
+
+        // 启动刷新失败但已有列表：只记录状态，不弹 toast
+        let seq = refresh.begin(false).unwrap();
+        let none = apply_versions_result(&mut list, &mut refresh, seq, Err("offline".into()));
+        assert!(none.is_none(), "有缓存时的启动刷新失败不弹 toast");
+        assert_eq!(list.latest, "0.3.0");
+        assert!(matches!(
+            refresh.last,
+            Some(VersionsOutcome::Err { manual: false, .. })
+        ));
+
+        // 没有旧列表时，启动刷新失败要提示
+        let mut empty = VersionList::default();
+        let mut fresh = VersionsRefresh::default();
+        let seq = fresh.begin(false).unwrap();
+        let (msg5, err5) =
+            apply_versions_result(&mut empty, &mut fresh, seq, Err("offline".into()))
+                .expect("无缓存启动失败应有提示");
+        assert!(err5);
+        assert!(msg5.contains("offline"), "{msg5}");
+
+        // 过期序号的结果直接忽略：不改列表、不弹提示、不动当前加载态
+        let mut stale_refresh = VersionsRefresh::default();
+        let old = stale_refresh.begin(false).unwrap();
+        let cur = stale_refresh.begin(true).unwrap();
+        let mut current = test_list(&["0.1.0"]);
+        assert!(apply_versions_result(
+            &mut current,
+            &mut stale_refresh,
+            old,
+            Ok(test_list(&["9.9.9"])),
+        )
+        .is_none());
+        assert_eq!(current.latest, "0.1.0");
+        assert!(stale_refresh.is_manual_loading());
+        let _ = apply_versions_result(
+            &mut current,
+            &mut stale_refresh,
+            cur,
+            Ok(test_list(&["0.1.0"])),
+        );
+
+        i18n::set(previous);
+    }
+
+    #[test]
+    fn version_refresh_messages_cover_both_languages() {
+        let _guard = i18n::TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = if i18n::is_en() { Lang::En } else { Lang::Zh };
+        i18n::set(Lang::Zh);
+        assert_eq!(
+            versions_refresh_ok_text(3, true),
+            "版本列表已更新（共 3 个版本）"
+        );
+        assert_eq!(
+            versions_refresh_ok_text(3, false),
+            "刷新完成，版本列表无变化（共 3 个版本）"
+        );
+        i18n::set(Lang::En);
+        assert_eq!(
+            versions_refresh_ok_text(3, true),
+            "Version list updated (3 versions)"
+        );
+        assert_eq!(
+            versions_refresh_ok_text(3, false),
+            "Refresh complete; version list unchanged (3 versions)"
+        );
+        i18n::set(previous);
     }
 }

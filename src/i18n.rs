@@ -353,6 +353,13 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("最近操作输出", "Last operation output"),
     ("版本管理", "Version management"),
     ("刷新", "Refresh"),
+    ("刷新中…", "Refreshing…"),
+    ("正在刷新版本列表…", "Refreshing the version list…"),
+    ("版本列表已更新（共 {} 个版本）", "Version list updated ({} versions)"),
+    ("刷新完成，版本列表无变化（共 {} 个版本）", "Refresh complete; version list unchanged ({} versions)"),
+    ("版本列表刷新失败，点「刷新」重试", "Version list refresh failed — click Refresh to retry"),
+    ("点上方「刷新」重试", "Click “Refresh” above to retry"),
+    ("npm registry 没有返回任何版本", "The npm registry returned no versions"),
     ("源码仓库", "Source repo"),
     ("DSH Launch Console 启动失败: {}", "DSH Launch Console failed to start: {}"),
     ("依赖", "dep"),
@@ -535,5 +542,24 @@ mod tests {
     fn labels_are_self_named() {
         assert_eq!(Lang::Zh.label(), "中文");
         assert_eq!(Lang::En.label(), "English");
+    }
+
+    #[test]
+    fn version_refresh_messages_have_english_translations() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = if is_en() { Lang::En } else { Lang::Zh };
+        set(Lang::En);
+        for key in [
+            "刷新中…",
+            "正在刷新版本列表…",
+            "版本列表已更新（共 {} 个版本）",
+            "刷新完成，版本列表无变化（共 {} 个版本）",
+            "版本列表刷新失败，点「刷新」重试",
+            "点上方「刷新」重试",
+            "npm registry 没有返回任何版本",
+        ] {
+            assert_ne!(lookup(key), key, "缺少英文译文: {key}");
+        }
+        set(previous);
     }
 }

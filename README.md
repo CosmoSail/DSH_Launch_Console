@@ -14,8 +14,8 @@ Agent 可以读取启动器返回的 JSON 结果，判断服务是否就绪、�
 
 | 系统 | 安装方式 |
 | --- | --- |
-| Windows | 下载 `DSH_Launch_Console-Setup-0.4.2.exe`，双击安装，无需管理员权限。 |
-| Debian / Ubuntu（x86-64） | 下载 `.deb` 后，在下载目录运行 `sudo apt install ./dsh-launch-console_0.4.2_amd64.deb`。 |
+| Windows | 下载 `DSH_Launch_Console-Setup-0.4.3.exe`，双击安装，无需管理员权限。 |
+| Debian / Ubuntu（x86-64） | 下载 `.deb` 后，在下载目录运行 `sudo apt install ./dsh-launch-console_0.4.3_amd64.deb`。 |
 
 启动器不包含 DSH。请先准备 **Node.js 18 或更高版本和 npm**。
 

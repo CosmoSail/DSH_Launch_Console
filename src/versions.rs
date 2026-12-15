@@ -14,7 +14,7 @@ use crate::procs;
 use crate::{tr, trf};
 
 /// 一个可选版本。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionInfo {
     pub version: String,
     /// npm dist-tag（latest / next / alpha…），无则为空
@@ -26,7 +26,7 @@ pub struct VersionInfo {
 }
 
 /// 版本目录快照。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VersionList {
     pub versions: Vec<VersionInfo>,
     /// 最新稳定版本（dist-tags.latest）
@@ -90,7 +90,7 @@ pub fn load_cache() -> Option<VersionList> {
     }
 }
 
-fn save_cache(list: &VersionList) {
+pub(crate) fn save_cache(list: &VersionList) {
     let tags: serde_json::Map<String, serde_json::Value> = list
         .tags
         .iter()
@@ -116,18 +116,8 @@ fn save_cache(list: &VersionList) {
     let _ = std::fs::write(cache_file(), serde_json::to_string_pretty(&doc).unwrap_or_default());
 }
 
-/// 从 npm registry 抓取版本列表（阻塞，调用方应放在后台线程）。
-pub fn fetch_remote() -> Result<VersionList, String> {
-    let url = format!("https://registry.npmjs.org/{}", config::DSH_PACKAGE);
-    let body: serde_json::Value = config::http_agent()
-        .get(&url)
-        .header("Accept", "application/vnd.npm.install-v1+json, application/json")
-        .call()
-        .map_err(|e| trf!("无法访问 npm registry: {}", e))?
-        .body_mut()
-        .read_json()
-        .map_err(|e| trf!("npm registry 返回内容无法解析: {}", e))?;
-
+/// 解析 npm registry 返回的 packument：版本列表、dist-tags 与发布时间（拿不到时间为空）。
+fn parse_packument(body: &serde_json::Value) -> VersionList {
     let mut tags: Vec<(String, String)> = Vec::new();
     if let Some(t) = body.get("dist-tags").and_then(|x| x.as_object()) {
         for (k, v) in t {
@@ -170,12 +160,42 @@ pub fn fetch_remote() -> Result<VersionList, String> {
     }
 
     versions.sort_by(|a, b| compare_versions(&b.version, &a.version));
+    VersionList { versions, latest, tags, fetched_at: now_secs() }
+}
 
-    let list = VersionList { versions, latest, tags, fetched_at: now_secs() };
-    if !list.versions.is_empty() {
-        save_cache(&list);
+/// registry 返回空列表（缺 `versions` 字段、结构变了、镜像空壳）按失败处理：
+/// 不能把已有列表换空，也不能让界面一直停在「正在获取…」。
+fn non_empty_list(list: VersionList) -> Result<VersionList, String> {
+    if list.versions.is_empty() {
+        return Err(tr!("npm registry 没有返回任何版本").to_string());
     }
     Ok(list)
+}
+
+/// 两份版本列表的内容是否相同（忽略抓取时间 `fetched_at`）。
+///
+/// 手动刷新后用它判断「有变化 / 无变化」：无变化也要给用户明确反馈。
+pub fn same_list(a: &VersionList, b: &VersionList) -> bool {
+    a.latest == b.latest && a.tags == b.tags && a.versions == b.versions
+}
+
+/// 从 npm registry 抓取版本列表（阻塞，调用方应放在后台线程）。
+///
+/// 请求走 `config::http_agent()`：连接超时 10 秒、含读取响应体的总时限 60 秒，
+/// 网络挂起时也会失败返回，不会让界面无限转圈。
+pub fn fetch_remote() -> Result<VersionList, String> {
+    let url = format!("https://registry.npmjs.org/{}", config::DSH_PACKAGE);
+    let body: serde_json::Value = config::http_agent()
+        .get(&url)
+        .header("Accept", "application/vnd.npm.install-v1+json, application/json")
+        .call()
+        .map_err(|e| trf!("无法访问 npm registry: {}", e))?
+        .body_mut()
+        .read_json()
+        .map_err(|e| trf!("npm registry 返回内容无法解析: {}", e))?;
+
+    // 是否仍为最新请求由接收端判断，后台线程不能抢先覆盖缓存。
+    non_empty_list(parse_packument(&body))
 }
 
 /// 语义化版本比较（数字段优先，预发布版小于同号正式版）。
@@ -433,5 +453,78 @@ mod tests {
             Some("0.1.6-alpha.2")
         );
         assert_eq!(version_field(r#"{"name":"x"}"#), None);
+    }
+
+    #[test]
+    fn same_list_ignores_fetch_time_but_detects_content_changes() {
+        let base = VersionList {
+            versions: vec![VersionInfo {
+                version: "1.0.0".into(),
+                tag: "latest".into(),
+                published: "2026-01-01T00:00:00Z".into(),
+            }],
+            latest: "1.0.0".into(),
+            tags: vec![("latest".into(), "1.0.0".into())],
+            fetched_at: 100,
+        };
+        let mut again = base.clone();
+        again.fetched_at = 200;
+        assert!(same_list(&base, &again), "只有 fetched_at 不同应视为无变化");
+
+        let mut new_version = base.clone();
+        new_version.versions.push(VersionInfo {
+            version: "1.1.0".into(),
+            tag: String::new(),
+            published: String::new(),
+        });
+        assert!(!same_list(&base, &new_version));
+
+        let mut new_latest = base.clone();
+        new_latest.latest = "1.1.0".into();
+        assert!(!same_list(&base, &new_latest));
+
+        let mut new_tags = base.clone();
+        new_tags.tags.push(("next".into(), "1.1.0".into()));
+        assert!(!same_list(&base, &new_tags));
+    }
+
+    #[test]
+    fn parse_packument_reads_versions_tags_and_time() {
+        let body = serde_json::json!({
+            "dist-tags": { "latest": "0.2.0", "next": "0.3.0-rc.1" },
+            "versions": { "0.1.0": {}, "0.2.0": {}, "0.3.0-rc.1": {} },
+            "time": {
+                "0.1.0": "2026-01-01T00:00:00Z",
+                "0.2.0": "2026-02-01T00:00:00Z"
+            }
+        });
+        let list = parse_packument(&body);
+        assert_eq!(list.latest, "0.2.0");
+        assert_eq!(list.versions.len(), 3);
+        // 新版本在前
+        assert_eq!(list.versions[0].version, "0.3.0-rc.1");
+        assert_eq!(list.versions[0].tag, "next");
+        assert_eq!(list.versions[1].version, "0.2.0");
+        assert_eq!(list.versions[1].tag, "latest");
+        assert_eq!(list.versions[2].version, "0.1.0");
+        assert_eq!(list.versions[2].published, "2026-01-01T00:00:00Z");
+        assert!(list
+            .tags
+            .contains(&("latest".to_string(), "0.2.0".to_string())));
+    }
+
+    #[test]
+    fn empty_registry_list_is_an_error() {
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({ "dist-tags": { "latest": "0.1.0" } }),
+            serde_json::json!({ "versions": {} }),
+        ] {
+            let list = parse_packument(&body);
+            assert!(list.versions.is_empty());
+            assert!(non_empty_list(list).is_err(), "空列表必须按失败处理");
+        }
+        let body = serde_json::json!({ "versions": { "0.1.0": {} } });
+        assert!(non_empty_list(parse_packument(&body)).is_ok());
     }
 }
