@@ -19,6 +19,12 @@ use crate::versions::{self, Installed, VersionList};
 use crate::webui;
 use crate::tray::{self, TrayAction};
 
+mod registration;
+mod maintenance;
+mod run_log;
+mod tide;
+use crate::integration::MaintenanceEventLevel as Level;
+
 /// 实例启动超时：DSH 要挂载整棵 cordis 树，机器忙时明显变慢
 /// （`tests/test-startup-timing.ps1` 实测波动 2.3s ~ 28.4s，给了很大余量）。
 const INSTANCE_START_TIMEOUT_SECS: u64 = 180;
@@ -28,15 +34,18 @@ const INSTANCE_START_TIMEOUT_SECS: u64 = 180;
 /// 一个实例的运行状态：配置 + 本进程观察到的情况。
 ///
 /// 真正的实例逻辑在 [`crate::instances`]，这里只是把它连同一份界面状态一起放在
-/// `App` 里。界面状态目前用不到额外字段（选中/展开都由 `App` 的 `selected` /
-/// `section` 决定），但保留这层包装是为了将来加"每实例的界面状态"时不用改结构。
+/// `App` 里。注册任务和反馈跟随实例，而不是侧栏下标。
 struct InstItem {
     inst: instances::Instance,
+    registration: registration::RegistrationUi,
+    maintenance: maintenance::Maintenance,
+    log: run_log::RunLog,
 }
 
 impl InstItem {
     fn new(cfg: settings::InstanceConfig) -> Self {
-        Self { inst: instances::Instance::new(cfg) }
+        Self { inst: instances::Instance::new(cfg), registration: Default::default(),
+            maintenance: Default::default(), log: Default::default() }
     }
 }
 
@@ -299,11 +308,10 @@ pub struct App {
 
     /// 等用户确认的动作
     pending_confirm: Option<ConfirmAction>,
+    create_dialog: Option<registration::CreateDialog>,
 
     /// 提示消息 (文本, 是否错误)
     toast: Option<(String, bool)>,
-    /// 最近一次操作输出（折叠显示）
-    last_output: Option<String>,
 
     /// 托盘是否可用
     tray_ok: bool,
@@ -374,8 +382,8 @@ impl App {
             installed: Installed::default(),
             installing: None,
             pending_confirm: None,
+            create_dialog: None,
             toast: None,
-            last_output: None,
             tray_ok,
             cjk_available: font.is_some(),
             hidden_to_tray: false,
@@ -424,7 +432,9 @@ impl App {
         app.persist_instances();
 
         // 本地控制通道：只绑 127.0.0.1 的临时端口，描述文件写 %TEMP%
-        match control::Server::start(cc.egui_ctx.clone()) {
+        // 库不认识 egui：把「叫醒 UI 线程」作为回调注入（收到请求时 request_repaint）
+        let repaint_ctx = cc.egui_ctx.clone();
+        match control::Server::start(std::sync::Arc::new(move || repaint_ctx.request_repaint())) {
             Ok(server) => {
                 config::log(&format!(
                     "control channel listening on 127.0.0.1:{} (pid {})",
@@ -477,7 +487,12 @@ impl App {
     }
 
     /// 把实例配置的改动写回设置并落盘。
-    fn persist_instances(&mut self) {
+    fn persist_instances(&mut self) -> bool {
+        let changed: Vec<_> = self.insts.iter().enumerate().filter_map(|(idx, item)| {
+            let cfg = &item.inst.cfg;
+            let old = self.settings.instances.iter().find(|old| old.id == cfg.id)?;
+            registration::binding_changed(old, cfg).then_some(idx)
+        }).collect();
         self.settings.instances =
             self.insts.iter().map(|i| i.inst.cfg.clone()).collect();
         // 第一个实例同时回写到老的 url / profile 字段：0.2.5 及以前的代码路径
@@ -490,7 +505,13 @@ impl App {
         }
         if let Err(e) = self.settings.save() {
             config::log(&format!("save settings failed: {}", e));
+            return false;
         }
+        for idx in changed {
+            let item = &mut self.insts[idx];
+            item.registration.changed(&self.settings, &item.inst.cfg);
+        }
+        true
     }
 
     /// 启动时清掉上次残留的临时实例（验证实例不跨启动残留）。
@@ -506,6 +527,7 @@ impl App {
             return;
         }
         for id in &stale {
+            crate::integration::revoke_create_intent(&self.settings, id);
             let _ = config::remove_instance_dir(id);
             config::log(&format!("removed leftover ephemeral instance {}", id));
         }
@@ -526,7 +548,7 @@ impl App {
     }
 
     /// 新建一个实例（不动任何正在运行的进程）。
-    fn add_instance(&mut self) {
+    fn add_instance(&mut self, draft: registration::CreateDialog) {
         if self.insts.iter().filter(|i| !i.inst.cfg.is_global()).count()
             >= settings::MAX_INSTANCES
         {
@@ -554,7 +576,7 @@ impl App {
         let used_ids: Vec<String> =
             self.insts.iter().map(|i| i.inst.cfg.id.clone()).collect();
         // 自建实例只用自管版本，所以新建就带一个版本号（已装的最新那个，否则 npm 上的 latest）
-        let version = settings.recommended_version();
+        let version = draft.version.clone();
         let idx = {
             // 先算出配置再推入：new_instance 需要看当前列表来挑端口
             let cfg = settings.new_instance(name, version, |id| {
@@ -573,11 +595,16 @@ impl App {
         self.selected = idx;
         // 新建之后停在「概览」：配置就在那一页，用户接着改端口/版本最顺手
         self.section = Section::Overview;
-        self.persist_instances();
+        let saved = self.persist_instances();
+        let item = &mut self.insts[idx];
+        if saved {
+            item.registration.created(&self.settings, &item.inst.cfg, draft.opt_in_for(&item.inst.cfg), &self.egui_ctx);
+        }
         // 新建后就把「启动器控制」技能放进它的 DSH_HOME（幂等，失败只记日志）
         let _ = dsh::install_launcher_skill(&self.insts[idx].inst.cfg.resolved_home());
         let port = self.insts[idx].inst.cfg.port;
-        self.toast = Some((trf!("已新建实例（端口 {}）", port), false));
+        self.toast = Some(if saved { (trf!("已新建实例（端口 {}）", port), false) }
+            else { (tr!("实例未能保存，未启用自动注册。请检查数据目录。").into(), true) });
     }
 
     /// 执行一次卸载：`None` = 全局安装，`Some((实例, 版本))` = 那个实例的那个版本。
@@ -716,6 +743,7 @@ impl App {
         let Some(idx) = self.insts.iter().position(|i| i.inst.cfg.id == id) else {
             return Ok(());
         };
+        crate::integration::revoke_create_intent(&self.settings, id);
         // 先停并**等进程真正退出**（最多 5s）：Windows 上进程占着文件时，
         // 立刻 remove_dir_all 会失败并留下半删残骸。
         if let Some(mut p) = self.insts[idx].inst.proc.take() {
@@ -829,6 +857,8 @@ impl App {
         if item.inst.phase == instances::Phase::Starting {
             return; // 启动中，忽略重复点击
         }
+        item.registration.trigger(&self.settings, &item.inst.cfg, ctx);
+        item.maintenance.before_start(&self.settings, &item.inst.cfg, ctx, item.registration.busy());
 
         let version = want_version.clone();
         let version = if version.is_empty() { None } else { Some(version) };
@@ -854,6 +884,7 @@ impl App {
                 let now = std::time::Instant::now();
                 let item = &mut self.insts[idx];
                 item.inst.token = None;
+                item.log.started(&item.inst.cfg, spawned.log_offset);
                 item.inst.proc = Some(spawned);
                 item.inst.phase = instances::Phase::Starting;
                 // 与 instances 模块里的超时保持一致：DSH 要挂载整棵运行时树，机器忙时明显变慢
@@ -905,6 +936,8 @@ impl App {
         item.inst.token = None;
         item.inst.running_since = None;
         item.inst.boot_deadline = None;
+        item.log.launcher(&item.inst.cfg, Level::Info, tr!("实例已停止"));
+        item.maintenance.request();
         self.toast = Some((trf!("已关闭 {}", name), false));
     }
 
@@ -1062,7 +1095,12 @@ impl App {
                         .stroke(egui::Stroke::NONE)
                         .corner_radius(8.0)
                         .min_size(egui::vec2(0.0, BTN_H));
-                        if ui.add(ok).clicked() {
+                        let ok = ui.add(ok);
+                        if theme::is_dark() {
+                            tide::outline(ui, &ok, if c.is_destructive() { theme::err() } else { theme::accent() });
+                        }
+                        tide::feedback(ui, &ok);
+                        if ok.clicked() {
                             self.pending_confirm = None;
                             match c.clone() {
                                 // **不能在这里直接删**：确认条是在 console_overview 里画的，
@@ -1227,7 +1265,10 @@ impl App {
                         dsh::managed_versions(&self.insts[self.sel()].inst.cfg.id);
                     match res {
                         Ok(text) => {
-                            self.last_output = Some(text);
+                            for idx in &waiting {
+                                let item = &mut self.insts[*idx];
+                                item.log.launcher(&item.inst.cfg, Level::Success, &text);
+                            }
                             // 「装到自管目录」是"我要这个实例跑这个版本"：装完就切过去，
                             // 别让用户再点一次（否则界面还显示"全局安装"，像是没生效）。
                             for idx in &use_it {
@@ -1249,8 +1290,14 @@ impl App {
                             }
                         }
                         Err(e) => {
+                            for idx in waiting {
+                                let item = &mut self.insts[idx];
+                                item.log.launcher(&item.inst.cfg, Level::Error, &e);
+                                if item.inst.cfg.version == ver {
+                                    item.registration.trigger(&self.settings, &item.inst.cfg, ctx);
+                                }
+                            }
                             self.toast = Some((trf!("安装 DSH {} 失败", ver), true));
-                            self.last_output = Some(e);
                         }
                     }
                 }
@@ -1260,11 +1307,15 @@ impl App {
                     match res {
                         Ok(text) => {
                             self.toast = Some((title, false));
-                            self.last_output = Some(text);
+                            if let Some(item) = self.insts.first_mut() {
+                                item.log.launcher(&item.inst.cfg, Level::Success, &text);
+                            }
                         }
                         Err(e) => {
                             self.toast = Some((title, true));
-                            self.last_output = Some(e);
+                            if let Some(item) = self.insts.first_mut() {
+                                item.log.launcher(&item.inst.cfg, Level::Error, &e);
+                            }
                         }
                     }
                     self.installed = versions::installed();
@@ -1310,13 +1361,6 @@ impl App {
             }
         }
 
-        // 失败详情写进"最近操作输出"，便于对照
-        for item in self.insts.iter() {
-            if let instances::Phase::Failed(msg) = &item.inst.phase {
-                self.last_output = Some(msg.clone());
-            }
-        }
-
         if let Some(first) = events.first() {
             self.toast = Some((events.join("\n"), false));
             let _ = first;
@@ -1324,6 +1368,7 @@ impl App {
 
         // 起来了就按设置自动开浏览器（只对刚就绪的那些）
         for idx in newly_up {
+            self.insts[idx].maintenance.request();
             let (name, url, token, no_browser) = {
                 let i = &self.insts[idx].inst;
                 (
@@ -1577,6 +1622,9 @@ impl control::Backend for App {
 
     fn on_update(&mut self, cfg: &settings::InstanceConfig) {
         if let Some(item) = self.insts.iter_mut().find(|i| i.inst.cfg.id == cfg.id) {
+            if registration::binding_changed(&item.inst.cfg, cfg) {
+                item.registration.changed(&self.settings, cfg);
+            }
             item.inst.cfg = cfg.clone();
         }
         self.egui_ctx.request_repaint();
@@ -1623,6 +1671,19 @@ impl eframe::App for App {
         // CLI 控制请求：在 UI 线程执行，建/改实例与设置实时进界面
         self.poll_control();
         self.tick_ephemeral();
+        let selected = self.sel();
+        for (idx, item) in self.insts.iter_mut().enumerate() {
+            let active = self.page == Page::Console && self.section == Section::Overview && idx == selected;
+            let was_busy = item.registration.busy();
+            item.registration.poll(ctx, &item.inst.cfg, active);
+            if was_busy && !item.registration.busy() {
+                item.maintenance.reset();
+                item.maintenance.request();
+            }
+            item.log.observe(&item.inst.cfg, &item.inst.phase);
+            item.maintenance.tick(&self.settings, &item.inst.cfg, ctx, active,
+                item.inst.phase == instances::Phase::Running, item.registration.busy());
+        }
 
         if self.quit {
             self.shutdown();
@@ -1670,6 +1731,22 @@ impl eframe::App for App {
             egui::Stroke::new(1.0, theme::border()),
         );
 
+        if let Some(index) = self.insts.iter().position(|i| i.maintenance.alert(&i.inst.cfg)) {
+            egui::Panel::bottom("mcp_action").show(ui, |ui| {
+                let item = &mut self.insts[index];
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(theme::warn(), trf!("{} · {} 的 MCP 注册需要处理", display_name(&item.inst.cfg), item.inst.cfg.profile_or_default()));
+                    if btn_secondary(ui, tr!("查看配置")).clicked() {
+                        self.selected = index;
+                        self.page = Page::Console;
+                        self.section = Section::Overview;
+                        item.maintenance.focus = true;
+                        item.maintenance.dismiss();
+                    }
+                    if btn_ghost(ui, "×").clicked() { item.maintenance.dismiss(); }
+                });
+            });
+        }
         // 提示条：底部内嵌圆角卡片（左右留白，不铺满整条）
         if self.toast.is_some() {
             egui::Panel::bottom("toast")
@@ -1710,7 +1787,15 @@ impl eframe::App for App {
             self.run_instance_act(idx, act, &ctx);
         }
 
-        let _ = ctx;
+        if let Some(draft) = &mut self.create_dialog {
+            if let Some(create) = draft.show(&ctx, &self.settings) {
+                let draft = self.create_dialog.take().unwrap();
+                if create {
+                    self.add_instance(draft);
+                    self.page = Page::Console;
+                }
+            }
+        }
     }
 }
 
@@ -1741,49 +1826,49 @@ mod theme {
     // —— 画布与表面 ——
     /// 窗口画布（最底层）
     pub fn bg() -> Color32 {
-        pick(0xf4f6fa, 0x0e1218)
+        pick(0xf4f7fb, 0x0f172a)
     }
     /// 顶栏 / 侧栏
     pub fn sidebar() -> Color32 {
-        pick(0xffffff, 0x171c24)
+        pick(0xffffff, 0x162033)
     }
     /// 卡片表面
     pub fn card() -> Color32 {
-        pick(0xffffff, 0x181e27)
+        pick(0xffffff, 0x1e293b)
     }
     /// 控件底（次要按钮 / 输入框 / 提示条）
     pub fn surface() -> Color32 {
-        pick(0xf2f5fa, 0x222a36)
+        pick(0xf8fafc, 0x172235)
     }
     /// 控件悬停底
     pub fn surface_hover() -> Color32 {
-        pick(0xe9eef7, 0x2c3543)
+        pick(0xeff6ff, 0x26364c)
     }
 
     // —— 主色与语义色 ——
     pub fn accent() -> Color32 {
-        pick(0x1d54bd, 0x96bcff)
+        pick(0x1e40af, 0x93c5fd)
     }
     pub fn accent_soft() -> Color32 {
-        pick(0xe8f0ff, 0x1e2d49)
+        pick(0xdbeafe, 0x172554)
     }
     pub fn ok() -> Color32 {
-        pick(0x07673f, 0x68dfa2)
+        pick(0x065f46, 0x6ee7b7)
     }
     pub fn ok_soft() -> Color32 {
-        pick(0xe6f7ec, 0x14301f)
+        pick(0xd1fae5, 0x063c35)
     }
     pub fn warn() -> Color32 {
-        pick(0x895006, 0xf3c65c)
+        pick(0x92400e, 0xfcd34d)
     }
     pub fn warn_soft() -> Color32 {
-        pick(0xfdf3e2, 0x33280f)
+        pick(0xfef3c7, 0x422d13)
     }
     pub fn err() -> Color32 {
-        pick(0xb5232b, 0xff948e)
+        pick(0x991b1b, 0xfca5a5)
     }
     pub fn err_soft() -> Color32 {
-        pick(0xfdeceb, 0x3a1c1b)
+        pick(0xfee2e2, 0x481e2b)
     }
 
     // —— 实色：**按钮填充**专用 ——
@@ -1791,41 +1876,51 @@ mod theme {
     // 但拿它们当按钮底再配白字就糊了（亮蓝上的白字对比度只有 ~2:1）。
     // 所以按钮底色单独给一组饱和度够、白字压得住的实色。
     pub fn accent_solid() -> Color32 {
-        pick(0x215bd5, 0x2861d9)
+        pick(0x1d4ed8, 0x2563eb)
     }
     pub fn ok_solid() -> Color32 {
-        pick(0x0b7249, 0x087650)
+        pick(0x047857, 0x047857)
     }
     pub fn err_solid() -> Color32 {
-        pick(0xc12732, 0xc42c39)
+        pick(0xb91c1c, 0xb91c1c)
     }
 
     // —— 文字与描边 ——
     /// 主文字：浅色下近黑，深色下近白——**两边都不用灰字**
     pub fn text() -> Color32 {
-        pick(0x182230, 0xf7f9fd)
+        pick(0x0f172a, 0xf1f5f9)
     }
     /// 次要文字：浅色下中灰（白底上足够清），深色下用**很亮的浅色**，
     /// 不做"深灰压黑底"那种看不清的处理
     pub fn dim() -> Color32 {
-        pick(0x526177, 0xb7c6da)
+        pick(0x475569, 0xcbd5e1)
     }
     /// 描边 / 分隔线
     pub fn border() -> Color32 {
-        pick(0xe3e8f1, 0x2f3a4a)
+        pick(0xdfe6ef, 0x34445b)
     }
     pub fn control_border() -> Color32 {
-        pick(0x8996a9, 0x71839d)
+        pick(0x7a899f, 0x8396b1)
     }
 }
 
-/// 卡片的投影：浅色下很轻（白卡浮起），深色下加重一点（黑底上靠它分层）。
+/// 潮线卡片投影：浅色只留极淡阴影（0 2 6 0 / 黑 4%），深色取消投影、靠面色和细边分层。
 fn card_shadow() -> egui::epaint::Shadow {
     egui::epaint::Shadow {
         offset: [0, 2],
-        blur: if theme::is_dark() { 12 } else { 8 },
+        blur: 6,
         spread: 0,
-        color: egui::Color32::from_black_alpha(if theme::is_dark() { 60 } else { 15 }),
+        color: egui::Color32::from_black_alpha(if theme::is_dark() { 0 } else { 10 }),
+    }
+}
+
+/// 菜单与模态投影：浅色 8% / 深色 24% 黑（不靠毛玻璃分层）。
+fn popup_shadow() -> egui::epaint::Shadow {
+    egui::epaint::Shadow {
+        offset: [0, 4],
+        blur: 16,
+        spread: 0,
+        color: egui::Color32::from_black_alpha(if theme::is_dark() { 61 } else { 20 }),
     }
 }
 
@@ -1850,7 +1945,8 @@ fn apply_theme(ctx: &egui::Context) {
     v.hyperlink_color = theme::accent();
     v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(10);
-    v.popup_shadow = card_shadow();
+    v.popup_shadow = popup_shadow();
+    v.window_shadow = popup_shadow();
     v.selection.bg_fill = theme::accent().gamma_multiply(0.28);
     v.selection.stroke = Stroke::new(1.0, theme::accent());
 
@@ -1884,6 +1980,9 @@ fn apply_theme(ctx: &egui::Context) {
     v.widgets.open.bg_stroke = Stroke::new(1.0, theme::border());
     v.widgets.open.fg_stroke = Stroke::new(1.0, theme::text());
     v.widgets.open.corner_radius = radius;
+
+    // 潮线控件样式：统一输入框/下拉/按钮的边线、底色、悬停与圆角。
+    tide::style(&mut v);
 
     // 明暗两套都设成同一份，万一系统主题在运行中切换也不会跳成别的样子
     ctx.set_visuals_of(Theme::Light, v.clone());
@@ -2089,8 +2188,7 @@ impl App {
             }
             ui.add_space(GAP_S);
             if sidebar_action(ui, tr!("＋  新建实例")) {
-                self.add_instance();
-                self.page = Page::Console;
+                self.create_dialog = Some(registration::CreateDialog::new(&self.settings));
             }
         });
     }
@@ -2135,7 +2233,7 @@ impl App {
     }
 
     fn section_switch(&mut self, ui: &mut egui::Ui) {
-        // —— 分段切换：胶囊式 tab，选中项实色高亮 ——
+        // —— 分段切换：潮线胶囊 tab，选中项浅蓝底 + 蓝字 + 内描边 ——
         egui::Frame::NONE
             .fill(theme::card())
             .stroke(egui::Stroke::new(1.0, theme::border()))
@@ -2149,22 +2247,8 @@ impl App {
                         (Section::Versions, tr!("版本")),
                     ] {
                         let selected = self.section == sec;
-                        let btn = egui::Button::new(
-                            egui::RichText::new(label).size(FS_BODY).color(if selected {
-                                egui::Color32::WHITE
-                            } else {
-                                theme::dim()
-                            }),
-                        )
-                        .fill(if selected {
-                            theme::accent_solid()
-                        } else {
-                            egui::Color32::TRANSPARENT
-                        })
-                        .stroke(egui::Stroke::NONE)
-                        .corner_radius(8.0)
-                        .min_size(egui::vec2(84.0, BTN_H));
-                        if ui.add(btn).clicked() {
+                        let response = tide::segment(ui, label, selected);
+                        if response.clicked() {
                             self.section = sec;
                         }
                     }
@@ -2187,7 +2271,7 @@ impl App {
         // 全局安装那一份的版本号：没钉版本的实例显示的就是它，
         // 所以要在借用 self.insts 之前先取出来
         let global_ver = self.installed.global.clone();
-        let item = &self.insts[idx];
+        let item = &mut self.insts[idx];
         let inst = &item.inst;
         let running = matches!(inst.phase, instances::Phase::Running);
         let starting = matches!(inst.phase, instances::Phase::Starting);
@@ -2265,9 +2349,12 @@ impl App {
                 .stroke(egui::Stroke::NONE)
                 .min_size(egui::vec2(168.0, BTN_H_PRIMARY))
                 .corner_radius(8.0);
-                if ui
-                    .add_enabled(can_start, start_btn)
-                    .on_hover_text(if installing {
+                let start = ui.add_enabled(can_start, start_btn);
+                if can_start {
+                    if theme::is_dark() { tide::outline(ui, &start, if live { theme::accent() } else { theme::ok() }); }
+                    tide::action(ui, &start, start_label, if running { tide::Glyph::Open } else { tide::Glyph::Play }, egui::Color32::WHITE);
+                }
+                if start.on_hover_text(if installing {
                         tr!("正在安装这个版本，装好会自动启动")
                     } else if live {
                         tr!("已在运行：再点只会在浏览器新开一个 Web UI，不会重复起服务")
@@ -2284,15 +2371,18 @@ impl App {
                     egui::RichText::new(tr!("停止实例"))
                         .size(FS_BODY)
                         .strong()
-                        .color(if stoppable { egui::Color32::WHITE } else { theme::dim() }),
+                        .color(if stoppable { theme::err() } else { theme::dim() }),
                 )
-                .fill(if stoppable { theme::err_solid() } else { theme::surface() })
+                .fill(if stoppable { theme::err_soft() } else { theme::surface() })
                 .stroke(egui::Stroke::NONE)
                 .min_size(egui::vec2(120.0, BTN_H_PRIMARY))
                 .corner_radius(8.0);
-                if ui
-                    .add_enabled(stoppable, stop_btn)
-                    .on_disabled_hover_text(if running {
+                let stop = ui.add_enabled(stoppable, stop_btn);
+                if stoppable {
+                    tide::outline(ui, &stop, theme::err());
+                    tide::action(ui, &stop, tr!("停止实例"), tide::Glyph::Stop, theme::err());
+                }
+                if stop.on_disabled_hover_text(if running {
                         tr!("这个 DSH 不是本启动器启动的，为避免误杀，启动器不会结束它").to_owned()
                     } else { inst.status_text() })
                     .clicked()
@@ -2301,14 +2391,13 @@ impl App {
                 }
 
                 ui.add_space(GAP_S);
-                if ui
-                    .add(
+                let copy = ui.add(
                         egui::Button::new(egui::RichText::new(tr!("复制地址")).size(FS_BODY))
                             .min_size(egui::vec2(112.0, BTN_H_PRIMARY))
                             .corner_radius(8.0),
-                    )
-                    .clicked()
-                {
+                    );
+                tide::action(ui, &copy, tr!("复制地址"), tide::Glyph::Copy, theme::text());
+                if copy.clicked() {
                     ui.ctx().copy_text(inst.url(&host));
                     self.toast = Some((tr!("已复制服务地址").to_owned(), false));
                 }
@@ -2352,6 +2441,7 @@ impl App {
             let is_global = inst.cfg.is_global();
 
             let field_width = (ui.available_width() - 118.0).clamp(180.0, 760.0);
+            ui.add_enabled_ui(!item.registration.busy() && !item.maintenance.busy(), |ui| {
             egui::Grid::new(("inst_cfg", inst.cfg.id.as_str()))
                 .num_columns(2)
                 .spacing([12.0, 8.0])
@@ -2377,10 +2467,10 @@ impl App {
                     // 子实例的来源：只读展示父实例名字（parent_id 不构成层级）
                     if let Some(pid) = inst.cfg.parent_id.clone() {
                         let parent_name = self
-                            .insts
+                            .settings.instances
                             .iter()
-                            .find(|i| i.inst.cfg.id == pid)
-                            .map(|i| i.inst.cfg.name.clone())
+                            .find(|i| i.id == pid)
+                            .map(|i| i.name.clone())
                             .unwrap_or(pid);
                         ui.label(egui::RichText::new(tr!("父实例")).size(FS_AUX));
                         ui.label(
@@ -2478,14 +2568,20 @@ impl App {
                     ui.end_row();
                 });
 
+            });
+            let editing = changed.is_some() || self.pending_inst_act.is_some();
             if let Some((f, v)) = changed {
                 self.pending_inst_act = Some((idx, InstanceAct::EditField(f, v)));
             }
 
+            ui.add_space(GAP_S);
+            ui.separator();
+            item.registration.show(ui, &self.settings, &inst.cfg, editing || installing, &mut item.maintenance);
+
             if !is_global {
                 ui.add_space(GAP_M);
-                ui.horizontal(|ui| {
-                    if btn_danger(ui, tr!("删除这个实例"))
+                ui.add_enabled_ui(!item.registration.busy() && !item.maintenance.busy(), |ui| {
+                    if tide::delete_entry(ui, tr!("删除这个实例"))
                         .on_hover_text(tr!(
                             "将删除此实例及所有下级实例的托管目录和已装版本，无法撤销。"
                         ))
@@ -2500,7 +2596,6 @@ impl App {
         ui.add_space(GAP_M);
 
         // —— 日志 ——
-        let log_path = inst.log_path();
         let inst_name = display_name(&inst.cfg).to_owned();
         card(ui, |ui| {
             egui::CollapsingHeader::new(
@@ -2510,25 +2605,7 @@ impl App {
             )
             .default_open(false)
             .show(ui, |ui| {
-                // 日志区**可滚动**：滚轮或右侧滚动条都能翻历史行。
-                // 文本框按内容行数撑高，滚动交给 ScrollArea（否则会和文本框自身
-                // 的内部滚动打架，滚轮就不好使了）。
-                let tail = dsh::log_tail_at(&log_path, 400);
-                if tail.trim().is_empty() {
-                    ui.label(
-                        egui::RichText::new(tr!("暂无输出"))
-                            .size(FS_AUX)
-                            .color(theme::dim()),
-                    );
-                } else {
-                    log_view(ui, &tail, 280.0);
-                }
-
-                if let Some(out) = &self.last_output {
-                    ui.add_space(GAP_S);
-                    ui.label(egui::RichText::new(tr!("最近操作输出")).size(FS_AUX).color(theme::dim()));
-                    log_view(ui, out, 180.0);
-                }
+                item.log.show(ui, &self.settings, &inst.cfg);
             });
         });
     }
@@ -3224,24 +3301,6 @@ impl App {
     }
 }
 
-/// 只读日志视图：内容按行数撑高，外面套一层**可滚动**区域（滚轮 / 滚动条）。
-fn log_view(ui: &mut egui::Ui, text: &str, max_height: f32) {
-    let rows = text.lines().count().clamp(6, 600);
-    let body = text.to_string();
-    egui::ScrollArea::vertical()
-        .max_height(max_height)
-        .auto_shrink([false, false])
-        .stick_to_bottom(true)
-        .show(ui, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut body.as_str())
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(rows),
-            );
-        });
-}
-
 // ------------------------------------------------------------------ 小部件
 
 fn display_name(cfg: &settings::InstanceConfig) -> &str {
@@ -3263,7 +3322,7 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 
 /// 主按钮：实色底 + 白字（启动 / 确认 / 更新等主要动作）。
 fn btn_primary(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
-    ui.add(
+    let response = ui.add(
         egui::Button::new(
             egui::RichText::new(text.into())
                 .size(FS_BODY)
@@ -3273,7 +3332,10 @@ fn btn_primary(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
         .stroke(egui::Stroke::NONE)
         .corner_radius(8.0)
         .min_size(egui::vec2(0.0, BTN_H_PRIMARY)),
-    )
+    );
+    if theme::is_dark() { tide::outline(ui, &response, theme::accent()); }
+    tide::feedback(ui, &response);
+    response
 }
 
 /// 次要按钮：浅色底 + 1px 描边。
@@ -3288,19 +3350,21 @@ fn btn_secondary_enabled(
     enabled: bool,
 ) -> egui::Response {
     let color = if enabled { theme::text() } else { theme::dim() };
-    ui.add_enabled(
+    let response = ui.add_enabled(
         enabled,
         egui::Button::new(egui::RichText::new(text.into()).size(FS_BODY).color(color))
             .fill(theme::surface())
-            .stroke(egui::Stroke::new(1.0, theme::border()))
+            .stroke(egui::Stroke::new(1.0, theme::control_border()))
             .corner_radius(8.0)
             .min_size(egui::vec2(0.0, BTN_H)),
-    )
+    );
+    tide::feedback(ui, &response);
+    response
 }
 
 /// 危险按钮：红色实底 + 白字（删除 / 清理等不可撤销动作）。
 fn btn_danger(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
-    ui.add(
+    let response = ui.add(
         egui::Button::new(
             egui::RichText::new(text.into())
                 .size(FS_BODY)
@@ -3310,16 +3374,21 @@ fn btn_danger(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
         .stroke(egui::Stroke::NONE)
         .corner_radius(8.0)
         .min_size(egui::vec2(0.0, BTN_H)),
-    )
+    );
+    if theme::is_dark() { tide::outline(ui, &response, theme::err()); }
+    tide::feedback(ui, &response);
+    response
 }
 
 /// 无边框文字按钮（关闭提示条等次要动作）。
 fn btn_ghost(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
-    ui.add(
+    let response = ui.add(
         egui::Button::new(egui::RichText::new(text.into()).size(FS_AUX).color(theme::dim()))
             .frame(false)
             .min_size(egui::vec2(24.0, 24.0)),
-    )
+    );
+    tide::feedback(ui, &response);
+    response
 }
 
 /// 侧栏底部的整宽动作按钮（＋ 新建实例）：40 高、圆角 8、浅底 accent 字。
@@ -3328,7 +3397,7 @@ fn sidebar_action(ui: &mut egui::Ui, label: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
     let bg = if resp.hovered() { theme::accent_soft() } else { theme::surface() };
     let border =
-        if resp.hovered() { theme::accent().gamma_multiply(0.5) } else { theme::border() };
+        if resp.hovered() { theme::accent() } else { theme::control_border() };
     let p = ui.painter();
     p.rect_filled(rect, 8.0, bg);
     p.rect_stroke(rect, 8.0, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
@@ -3339,6 +3408,7 @@ fn sidebar_action(ui: &mut egui::Ui, label: &str) -> bool {
         egui::FontId::proportional(FS_BODY),
         theme::accent(),
     );
+    tide::feedback(ui, &resp);
     resp.on_hover_text(tr!("另起一个独立的 DSH")).clicked()
 }
 
@@ -3382,13 +3452,10 @@ fn sidebar_item(
         egui::Sense::click(),
     );
     let hovered = resp.hovered();
-    let bg = if selected {
-        theme::accent_soft()
-    } else if hovered {
-        theme::surface()
-    } else {
-        egui::Color32::TRANSPARENT
-    };
+    let selection = ui.ctx().animate_bool_with_time(resp.id.with("tide-selection"), selected, 0.12);
+    let hover = ui.ctx().animate_bool_with_time(resp.id.with("tide-hover"), hovered, 0.09);
+    let bg = theme::sidebar().lerp_to_gamma(theme::surface_hover(), hover)
+        .lerp_to_gamma(theme::accent_soft(), selection);
     ui.painter().rect_filled(rect, 10.0, bg);
     if selected {
         let bar = egui::Rect::from_min_size(
@@ -3402,7 +3469,7 @@ fn sidebar_item(
     let text_x = if let Some(col) = dot {
         let dot_y = if hint.is_empty() { SIDEBAR_ITEM_H / 2.0 } else { 20.0 };
         let c = rect.min + egui::vec2(20.0, dot_y);
-        ui.painter().circle_filled(c, 4.0, col);
+        tide::mark(ui.painter(), c, 4.0, col, tide::phase_mark(col));
         30.0
     } else {
         16.0
@@ -3424,11 +3491,17 @@ fn sidebar_item(
         paint(summary, FS_SMALL, theme::dim(), 38.0);
         resp.on_hover_text(format!("{title}\n{hint}"))
     };
+    tide::focus(ui, &resp);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
 
 /// 状态药丸：淡色底 + 圆点 + 文字（顶栏用）。
 fn status_chip(ui: &mut egui::Ui, label: &str, fg: egui::Color32, bg: egui::Color32) {
+    marked_chip(ui, label, fg, bg, tide::phase_mark(fg));
+}
+
+/// 状态药丸（可指定标记形状）：MCP 六态等区域用它区分同色状态。
+fn marked_chip(ui: &mut egui::Ui, label: &str, fg: egui::Color32, bg: egui::Color32, mark: tide::Mark) {
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), egui::FontId::proportional(FS_AUX), fg);
@@ -3442,7 +3515,7 @@ fn status_chip(ui: &mut egui::Ui, label: &str, fg: egui::Color32, bg: egui::Colo
     let p = ui.painter();
     p.rect_filled(rect, egui::CornerRadius::same(14), bg);
     let cy = rect.center().y;
-    p.circle_filled(egui::pos2(rect.left() + pad.x + dot / 2.0, cy), 3.5, fg);
+    tide::mark(p, egui::pos2(rect.left() + pad.x + dot / 2.0, cy), 3.5, fg, mark);
     p.galley(
         egui::pos2(rect.left() + pad.x + dot + 7.0, cy - galley.size().y / 2.0),
         galley,
@@ -3664,9 +3737,9 @@ fn version_row(
                         let b = if has_primary {
                             btn_secondary(ui, label)
                         } else {
-                            // 唯一的操作就是它（当前版本上的「卸载」）：用危险样式，
-                            // 别让唯一的按钮看着像不可点
-                            btn_danger(ui, label)
+                            // 唯一的操作就是它（当前版本上的「卸载」）：潮线危险入口
+                            // （浅红底 + 红字 + 红边）；实红只留给确认条里的最终危险确认
+                            tide::delete_entry(ui, &label)
                         };
                         if b.on_hover_text(hint).clicked() {
                             act = VersionRowAct::Secondary;

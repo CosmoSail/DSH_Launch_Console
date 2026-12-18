@@ -8,22 +8,22 @@
 //  - Linux/macOS: 自成进程组 + killpg 整树清理（无托盘，关闭即退出）
 #![cfg_attr(all(not(test), windows), windows_subsystem = "windows")]
 
-mod app;
-mod config;
-mod control;
-mod dsh;
-mod i18n;
-mod icon;
-mod instances;
-mod procs;
-mod selftest;
-mod settings;
-mod tray;
-mod versions;
-mod webui;
-
+// 控制核心在同一个 Cargo 包的 library target（dsh_launch_console）里；
+// 二进制只保留 GUI（app/icon/tray）、终端层（cli）与自检（selftest）。
+// 下面这些 re-export 保持 GUI 子模块里既有的 `crate::config` / `crate::tr!` 写法不变。
+pub use dsh_launch_console::{
+    config, control, dsh, i18n, instances, integration, procs, settings, versions, webui,
+};
+pub use dsh_launch_console::{tr, trf};
 #[cfg(windows)]
-mod winproc;
+pub use dsh_launch_console::winproc;
+
+mod app;
+mod cli;
+mod icon;
+mod mcp;
+mod selftest;
+mod tray;
 
 fn main() {
     // panic 兜底：GUI 进程没有控制台，默认的 panic 输出谁也看不见——
@@ -51,6 +51,12 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    // MCP stdio 适配器：先于 GUI 互斥体、托盘、窗口、CLI 打印和退出分支分流。
+    // 只认第一个参数 mcp；不初始化 GUI、不打开窗口。
+    if args.first().map(|a| a == "mcp").unwrap_or(false) {
+        std::process::exit(mcp::run(&args[1..]));
+    }
+
     // 诊断模式：不建窗口，只验证「启动 → 就绪 → 拿 token → 整树关闭」这条链路。
     // 用独立端口/独立 DSH_HOME，绝不碰正在使用的会话。
     if args.iter().any(|a| a == "--selftest" || a == "--diagnose") {
@@ -60,7 +66,7 @@ fn main() {
 
     // 有子命令 → 进入 CLI 控制模式；不初始化 GUI。
     if !args.is_empty() {
-        control::run_cli(&args);
+        cli::run_cli(&args);
     }
 
     // 语言要在任何界面文案出现之前定下来（设置里选过就用设置，没选过跟系统区域）

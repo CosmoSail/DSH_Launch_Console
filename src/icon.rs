@@ -29,9 +29,6 @@ pub const TASKBAR_ICON_SIZE: u32 = 256;
 
 /// 侧栏 / 标题使用的 32×32 鲸鱼（黑色）。
 pub const LOGO_RGBA: &[u8] = include_bytes!("icon-32.rgba");
-/// 深色模式下用的白色鲸鱼：黑鲸鱼放在深色顶栏上会看不见，
-/// 这份是同一张图反相 RGB、保留 alpha 得到的（构建期不生成，直接随源码提交）。
-pub const LOGO_WHITE_RGBA: &[u8] = include_bytes!("icon-32-white.rgba");
 pub const LOGO_SIZE: u32 = 32;
 
 /// 供 eframe 设置窗口图标。
@@ -43,21 +40,30 @@ pub fn window_icon() -> egui::IconData {
     }
 }
 
-/// 把 32×32 鲸鱼转成 egui 纹理（每种风格各缓存一次）。
+/// 顶栏使用高清源，按 4×4 覆盖率预滤波到 64px。托盘仍使用原 32px 资产。
 /// `dark = true` 时用白色版本，保证深色顶栏上也看得清。
 pub fn logo_texture(ctx: &egui::Context, dark: bool) -> egui::TextureHandle {
     static LIGHT: OnceLock<egui::TextureHandle> = OnceLock::new();
     static DARK: OnceLock<egui::TextureHandle> = OnceLock::new();
-    let (cell, rgba, name) = if dark {
-        (&DARK, LOGO_WHITE_RGBA, "dsh-whale-white")
+    let (cell, name) = if dark {
+        (&DARK, "dsh-whale-white")
     } else {
-        (&LIGHT, LOGO_RGBA, "dsh-whale")
+        (&LIGHT, "dsh-whale")
     };
     cell.get_or_init(|| {
-        let img = egui::ColorImage::from_rgba_unmultiplied(
-            [LOGO_SIZE as usize, LOGO_SIZE as usize],
-            rgba,
-        );
+        let mut rgba = vec![if dark { 255 } else { 0 }; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let mut alpha = 0_u16;
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        alpha += TASKBAR_ICON_RGBA[((4 * y + dy) * 256 + 4 * x + dx) * 4 + 3] as u16;
+                    }
+                }
+                rgba[(y * 64 + x) * 4 + 3] = ((alpha + 8) / 16) as u8;
+            }
+        }
+        let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], &rgba);
         ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
     })
     .clone()

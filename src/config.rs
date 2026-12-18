@@ -96,6 +96,14 @@ pub fn remove_instance_dir(id: &str) -> Result<(), String> {
     if !dir.exists() {
         return Ok(());
     }
+    // 正常删除实例前，只解除这个实例自己的受管 MCP 注册；归属不明或解除失败时
+    // 保留实例目录并返回错误（调用方提示待处理）。保留数据删除不走这里。
+    crate::integration::unregister_managed_for_instance(id).map_err(|e| {
+        format!(
+            "删除实例目录前无法解除该实例的 MCP 注册（待处理）：{}",
+            e
+        )
+    })?;
     std::fs::remove_dir_all(&dir).map_err(|e| {
         format!(
             "删不掉实例目录 {}：{}\n（若实例正在运行，请先关闭它再删）",

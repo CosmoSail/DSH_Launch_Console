@@ -8,6 +8,9 @@
 //!   `logic()` 里执行（建实例/改设置实时进界面，start/stop 复用现有进程树管理）。
 //!
 //! 关键约束：零新依赖、只绑 loopback、随机 token、命令白名单、请求串行。
+//!
+//! 本模块位于共享 library target：只返回结果，不打印终端、不退出进程；
+//! CLI 的渲染/输出/退出在二进制 `src/cli.rs`，GUI 重绘通过注入的 [`Notify`] 回调完成。
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -383,17 +386,7 @@ fn parse_instance(
                 }
                 i += 1;
             }
-            if name.is_none()
-                && port.is_none()
-                && profile.is_none()
-                && version.is_none()
-                && home.is_none()
-                && own_home.is_none()
-            {
-                return Err(CtlError::usage(
-                    "instance update 至少要给一个要改的字段（--name/--port/--profile/--version/--home/--own-home）",
-                ));
-            }
+            ensure_update_fields(&name, &port, &profile, &version, &home, &own_home)?;
             Ok(Command::Update { target: first, name, port, profile, version, home, own_home })
         }
         "start" => {
@@ -497,6 +490,29 @@ fn one_target(rest: &[String], what: &str) -> Result<String, CtlError> {
     }
 }
 
+/// `instance update` 至少改一个字段（CLI 解析与 MCP 适配共用同一条规则）。
+pub fn ensure_update_fields(
+    name: &Option<String>,
+    port: &Option<u16>,
+    profile: &Option<String>,
+    version: &Option<String>,
+    home: &Option<String>,
+    own_home: &Option<bool>,
+) -> Result<(), CtlError> {
+    if name.is_none()
+        && port.is_none()
+        && profile.is_none()
+        && version.is_none()
+        && home.is_none()
+        && own_home.is_none()
+    {
+        return Err(CtlError::usage(
+            "instance update 至少要给一个要改的字段（--name/--port/--profile/--version/--home/--own-home）",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_settings(args: &[String]) -> Result<Command, CtlError> {
     match args.first().map(|s| s.as_str()) {
         Some("get") if args.len() == 1 => Ok(Command::SettingsGet),
@@ -517,8 +533,8 @@ fn parse_bool(v: &str) -> Result<bool, CtlError> {
     }
 }
 
-/// `30m` / `90s` / `1h` / 纯秒数。
-fn parse_duration(v: &str) -> Result<u64, CtlError> {
+/// `30m` / `90s` / `1h` / 纯秒数（CLI 与 MCP 共用）。
+pub fn parse_duration(v: &str) -> Result<u64, CtlError> {
     let v = v.trim();
     if v.ends_with("ms") {
         return Err(CtlError::usage("不支持毫秒：时长请用 30s / 30m / 1h"));
@@ -1037,6 +1053,7 @@ fn cmd_update<B: Backend>(
     }
     b.on_update(&cfg);
     b.save_settings()?;
+    let _ = crate::integration::on_instance_config_changed(b.settings(), &cfg.id);
     Ok(item_json(b, &cfg, true))
 }
 
@@ -1108,6 +1125,22 @@ fn cmd_delete<B: Backend>(
     }
     let mut deleted: Vec<String> = Vec::new();
     for c in descendants.iter().chain(std::iter::once(&id)) {
+        // 删除生命周期：先处理本实例自己的 MCP 注册归属。
+        // - 正常删除：只解除该实例自己的受管注册；失败则保留实例并提示待处理。
+        // - 保留数据：保留档案与 Bundle/Profile，但标记停用并关闭自动维护。
+        if keep_data {
+            if let Err(e) = crate::integration::disable_managed_for_instance(c) {
+                return Err(CtlError::new(
+                    EXIT_CONFLICT,
+                    format!("删除实例 {} 前停用 MCP 注册失败（待处理）：{}", c, e),
+                ));
+            }
+        } else if let Err(e) = crate::integration::unregister_managed_for_instance(c) {
+            return Err(CtlError::new(
+                EXIT_CONFLICT,
+                format!("删除实例 {} 前解除 MCP 注册失败（待处理）：{}", c, e),
+            ));
+        }
         match b.remove_instance(c, keep_data) {
             Ok(()) => {
                 b.on_delete(c);
@@ -1362,6 +1395,10 @@ pub struct Incoming {
     pub reply: SyncSender<String>,
 }
 
+/// GUI 唤醒回调：控制通道收到请求后调用它（GUI 注入 `request_repaint`）。
+/// 库本身不依赖 egui；`Notify` 只负责“有请求到了，去唤醒 UI 线程”。
+pub type Notify = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 /// 控制通道服务端（GUI 持有）。
 pub struct Server {
     pub port: u16,
@@ -1376,7 +1413,7 @@ impl Drop for Server {
 
 impl Server {
     /// 启动监听并把 `{port, token, pid}` 写入描述文件。
-    pub fn start(ctx: egui::Context) -> Result<Self, String> {
+    pub fn start(notify: Notify) -> Result<Self, String> {
         let listener = TcpListener::bind(("127.0.0.1", 0))
             .map_err(|e| format!("控制通道监听失败: {}", e))?;
         let port = listener
@@ -1392,8 +1429,8 @@ impl Server {
                 for stream in listener.incoming().flatten() {
                     let tx = tx.clone();
                     let token = token_for_thread.clone();
-                    let ctx = ctx.clone();
-                    std::thread::spawn(move || handle_conn(stream, tx, token, ctx));
+                    let notify = notify.clone();
+                    std::thread::spawn(move || handle_conn(stream, tx, token, notify));
                 }
             })
             .map_err(|e| format!("控制通道线程启动失败: {}", e))?;
@@ -1404,7 +1441,7 @@ impl Server {
     }
 }
 
-fn handle_conn(mut stream: TcpStream, tx: Sender<Incoming>, token: String, ctx: egui::Context) {
+fn handle_conn(mut stream: TcpStream, tx: Sender<Incoming>, token: String, notify: Notify) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let Ok(clone) = stream.try_clone() else { return };
@@ -1431,7 +1468,7 @@ fn handle_conn(mut stream: TcpStream, tx: Sender<Incoming>, token: String, ctx: 
         return;
     }
     // 请求到了：叫醒 UI 线程（窗口收进托盘/空闲时也要处理）
-    ctx.request_repaint();
+    notify();
     let reply = match rrx.recv_timeout(timeout) {
         Ok(line) => line,
         Err(_) => reply_error(&CtlError::new(EXIT_TIMEOUT, "启动器处理请求超时")),
@@ -1544,63 +1581,90 @@ pub fn parse_reply(line: &str) -> Result<Value, CtlError> {
     Err(CtlError::new(code, msg))
 }
 
-// ------------------------------------------------------------------ CLI 入口
+// ------------------------------------------------------------------ 共享调用入口
 
-/// CLI 主流程：解析、执行（在线/离线）、按需等待、输出、退出。
-pub fn run_cli(args: &[String]) -> ! {
+/// caller 是否仍对应一份存在的实例（id 或名字，沿用现有 `find_instance` 判定）。
+/// MCP 适配层在分派写操作前复用；每次重新读取设置，不缓存。CLI 行为不变。
+pub fn caller_exists(caller: &str) -> bool {
+    Settings::load().find_instance(caller).is_some()
+}
+
+/// 一次命令调用的结果：由调用方（CLI 渲染 / 后续协议适配）决定如何输出与退出。
+pub struct CallOutcome {
+    /// 解析出的命令；参数解析失败时为 `None`。
+    pub command: Option<Command>,
+    /// 是否请求 JSON 输出。
+    pub json: bool,
+    /// 执行结果（成功为 data，失败为业务码 + 消息）。
+    pub result: Result<Value, CtlError>,
+}
+
+/// 解析 argv、按当前 GUI 状态路由（在线走本机控制通道、离线读写设置），
+/// 必要时在调用侧等待状态，返回结果而不是打印或退出进程。
+///
+/// - 每次调用都重新判定 GUI 是否在运行，不缓存设置或认证信息；
+/// - `caller` 由调用方提供（CLI 读 `DSH_LAUNCH_CONSOLE_INSTANCE`，
+///   后续协议适配由可信启动上下文绑定）；
+/// - 终端输出、渲染与退出码由调用方（`src/cli.rs`）处理。
+pub fn call(args: &[String], caller: Option<&str>) -> CallOutcome {
     let mut json = args.iter().any(|a| a == "--json");
-    let caller = config::env_nonempty("DSH_LAUNCH_CONSOLE_INSTANCE");
-    let parsed = parse_invocation(args);
-    let (cmd, mut result) = match parsed {
-        Err(e) => (None, Err(e)),
+    match parse_invocation(args) {
+        Err(e) => CallOutcome { command: None, json, result: Err(e) },
         Ok(inv) => {
             json = inv.json;
-            let cmd = inv.command.clone();
-            let running = config::launcher_running();
-            let result = match &cmd {
-                Command::Help | Command::Version => execute(cmd.clone(), &mut SettingsBackendStub, caller.as_deref()),
-                _ if running => send_request(&cmd, caller.as_deref()),
-                _ => execute_offline(cmd.clone(), caller.clone()),
-            };
-            (Some(inv), result)
-        }
-    };
-    // start/stop/wait 的等待在 CLI 侧做：GUI 处理命令必须是非阻塞的
-    if let (Some(inv), Ok(_)) = (&cmd, &result) {
-        let waiting = if inv.wait {
-            match &inv.command {
-                Command::Start { target, .. } => Some((target.clone(), "running")),
-                Command::Stop { target, .. } => Some((target.clone(), "stopped")),
-                Command::Wait { target, state } => Some((target.clone(), state.as_str())),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some((target, want)) = waiting {
-            result = wait_for_state(&target, want, inv.timeout_secs, caller.as_deref());
+            let mut outcome = invoke(inv, caller);
+            outcome.json = json;
+            outcome
         }
     }
-    let (text, code) = match &result {
-        Ok(data) => {
-            let body = if json {
-                reply_success(data)
-            } else {
-                render_human(cmd.as_ref().map(|i| &i.command), data)
-            };
-            (body, EXIT_OK)
+}
+
+/// 执行一个已经构造好的调用规划：按当前 GUI 状态路由（在线优先，确认离线才走
+/// 离线后端），然后按 `wait` 在调用侧轮询目标状态。返回结果，不打印、不退出。
+///
+/// MCP 适配器直接构造强类型 [`Invocation`] 走这里，不再拼 argv。
+pub fn invoke(inv: Invocation, caller: Option<&str>) -> CallOutcome {
+    let result = dispatch(&inv, caller);
+    let result = wait_if_needed(&inv, caller, result);
+    CallOutcome { command: Some(inv.command), json: inv.json, result }
+}
+
+/// 只做路由与执行（短操作，不含等待）：GUI 在线走本机控制通道，确认离线才读写
+/// 设置；每次调用都重新判定 GUI 是否在运行。
+pub fn dispatch(inv: &Invocation, caller: Option<&str>) -> Result<Value, CtlError> {
+    let cmd = &inv.command;
+    let running = config::launcher_running();
+    match cmd {
+        Command::Help | Command::Version => {
+            execute(cmd.clone(), &mut SettingsBackendStub, caller)
         }
-        Err(e) => {
-            let body = if json {
-                reply_error(e)
-            } else {
-                format!("错误（{}）：{}", e.code, e.message)
-            };
-            (body, e.code)
-        }
+        _ if running => send_request(cmd, caller),
+        _ => execute_offline(cmd.clone(), caller.map(|s| s.to_string())),
+    }
+}
+
+/// 按调用规划的 `wait` 等待目标状态（调用侧轮询，不持有任何写锁）。
+/// 等待失败/超时返回对应业务码；执行本身失败时原样返回，不重复等待。
+pub fn wait_if_needed(
+    inv: &Invocation,
+    caller: Option<&str>,
+    result: Result<Value, CtlError>,
+) -> Result<Value, CtlError> {
+    if !inv.wait {
+        return result;
+    }
+    let waiting = match &inv.command {
+        Command::Start { target, .. } => Some((target.clone(), "running")),
+        Command::Stop { target, .. } => Some((target.clone(), "stopped")),
+        Command::Wait { target, state } => Some((target.clone(), state.as_str())),
+        _ => None,
     };
-    print_out(&text);
-    std::process::exit(code);
+    match (waiting, result) {
+        (Some((target, want)), Ok(_)) => {
+            wait_for_state(&target, want, inv.timeout_secs, caller)
+        }
+        (_, other) => other,
+    }
 }
 
 /// 没有 settings 的 HELP/VERSION 占位后端（只执行只读命令）。
@@ -1685,182 +1749,7 @@ fn wait_for_state(
     }
 }
 
-/// 输出到终端。GUI 子系统 exe 从 PowerShell 直接调用时没有控制台句柄，
-/// Windows 下 attach 到父控制台并把输出写到 CONOUT$；都失败就落盘兜底。
-fn print_out(text: &str) {
-    let mut written = false;
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Console::{
-            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
-        };
-        let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
-        if !handle.is_null() && handle != (-1isize as *mut std::ffi::c_void) {
-            use std::io::Write as _;
-            let mut out = std::io::stdout();
-            if writeln!(out, "{}", text).and_then(|_| out.flush()).is_ok() {
-                written = true;
-            }
-        }
-        if !written {
-            unsafe {
-                AttachConsole(ATTACH_PARENT_PROCESS);
-            }
-            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
-                use std::io::Write as _;
-                if writeln!(f, "{}", text).and_then(|_| f.flush()).is_ok() {
-                    written = true;
-                }
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        use std::io::Write as _;
-        let mut out = std::io::stdout();
-        if writeln!(out, "{}", text).and_then(|_| out.flush()).is_ok() {
-            written = true;
-        }
-    }
-    if !written {
-        let _ = std::fs::write(config::last_cli_file(), text);
-        #[cfg(not(windows))]
-        eprintln!("{}", text);
-    }
-}
-
-// ------------------------------------------------------------------ 人类可读输出
-
-fn render_human(cmd: Option<&Command>, data: &Value) -> String {
-    let cmd = cmd.cloned().unwrap_or(Command::Help);
-    match cmd {
-        Command::Help => help_text(),
-        Command::Version => format!(
-            "DSH Launch Console {}",
-            data.get("version").and_then(|x| x.as_str()).unwrap_or(env!("CARGO_PKG_VERSION"))
-        ),
-        Command::Status => format!(
-            "启动器：{}\n实例：{} 个（运行中 {}）\nURL：{}\nprofile：{}",
-            data.get("launcher").and_then(|x| x.as_str()).unwrap_or("?"),
-            data.get("instances").and_then(|x| x.as_u64()).unwrap_or(0),
-            data.get("running").and_then(|x| x.as_u64()).unwrap_or(0),
-            data.get("url").and_then(|x| x.as_str()).unwrap_or(""),
-            data.get("profile").and_then(|x| x.as_str()).unwrap_or(""),
-        ),
-        Command::List { .. } => {
-            let empty = Vec::new();
-            let items = data
-                .get("instances")
-                .and_then(|x| x.as_array())
-                .unwrap_or(&empty);
-            let mut out = String::from("ID        名字                 端口    PROFILE   VERSION      状态\n");
-            fn walk(items: &[Value], indent: usize, out: &mut String) {
-                for it in items {
-                    let id = it.get("id").and_then(|x| x.as_str()).unwrap_or("");
-                    let name = it.get("name").and_then(|x| x.as_str()).unwrap_or("");
-                    let port = it.get("port").and_then(|x| x.as_u64()).unwrap_or(0);
-                    let profile = it.get("profile").and_then(|x| x.as_str()).unwrap_or("");
-                    let version = it.get("version").and_then(|x| x.as_str());
-                    let version = match version {
-                        Some(v) if !v.is_empty() => v.to_string(),
-                        _ => "global".to_string(),
-                    };
-                    let state = it.get("state").and_then(|x| x.as_str()).unwrap_or("");
-                    out.push_str(&format!(
-                        "{:10} {:>20}  {:5}  {:7} {:12} {}\n",
-                        id,
-                        format!("{}{}", "  ".repeat(indent), name),
-                        port,
-                        profile,
-                        version,
-                        state
-                    ));
-                    if let Some(children) = it.get("children").and_then(|x| x.as_array()) {
-                        walk(children, indent + 1, out);
-                    }
-                }
-            }
-            walk(items, 0, &mut out);
-            out.trim_end().to_string()
-        }
-        Command::Show { .. } | Command::Start { .. } => {
-            let id = data.get("id").and_then(|x| x.as_str()).unwrap_or("");
-            format!(
-                "实例 {}（{}）\n  端口：{}   profile：{}   版本：{}\n  状态：{}   URL：{}\n  临时：{}   父实例：{}",
-                id,
-                data.get("name").and_then(|x| x.as_str()).unwrap_or(""),
-                data.get("port").and_then(|x| x.as_u64()).unwrap_or(0),
-                data.get("profile").and_then(|x| x.as_str()).unwrap_or(""),
-                data.get("version").and_then(|x| x.as_str()).unwrap_or("global"),
-                data.get("state").and_then(|x| x.as_str()).unwrap_or(""),
-                data.get("url").and_then(|x| x.as_str()).unwrap_or(""),
-                data.get("ephemeral").and_then(|x| x.as_bool()).unwrap_or(false),
-                data.get("parent_name").and_then(|x| x.as_str()).unwrap_or("-"),
-            )
-        }
-        Command::Create { .. } => format!(
-            "已创建实例 {}（{}），端口 {}",
-            data.get("id").and_then(|x| x.as_str()).unwrap_or(""),
-            data.get("name").and_then(|x| x.as_str()).unwrap_or(""),
-            data.get("port").and_then(|x| x.as_u64()).unwrap_or(0),
-        ),
-        Command::Update { .. } => format!(
-            "已更新实例 {}（{}）",
-            data.get("id").and_then(|x| x.as_str()).unwrap_or(""),
-            data.get("name").and_then(|x| x.as_str()).unwrap_or(""),
-        ),
-        Command::Delete { .. } => {
-            let ids = data
-                .get("deleted")
-                .and_then(|x| x.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            format!(
-                "已删除：{}\n自管目录：{}\n自定义 home：{}",
-                ids,
-                if data.get("managed_dir_removed").and_then(|x| x.as_bool()).unwrap_or(false) {
-                    "已删除"
-                } else if data.get("managed_dir_kept").and_then(|x| x.as_bool()).unwrap_or(false) {
-                    "保留（--keep-data）"
-                } else {
-                    "不存在"
-                },
-                match data.get("custom_home").and_then(|x| x.as_str()) {
-                    Some(p) => format!("保留（{}，不属于自管目录）", p),
-                    None => "无".to_string(),
-                },
-            )
-        }
-        Command::Stop { .. } | Command::Wait { .. } => format!(
-            "{}：{}",
-            data.get("id").and_then(|x| x.as_str()).unwrap_or(""),
-            data.get("state").and_then(|x| x.as_str()).unwrap_or("")
-        ),
-        Command::Open { .. } => format!(
-            "已打开 {}",
-            data.get("url").and_then(|x| x.as_str()).unwrap_or("")
-        ),
-        Command::SettingsGet => format!(
-            "url: {}\nprofile: {}\nlanguage: {}\ntheme: {}\nclose_action: {}\nauto_open_browser: {}",
-            data.get("url").and_then(|x| x.as_str()).unwrap_or(""),
-            data.get("profile").and_then(|x| x.as_str()).unwrap_or(""),
-            data.get("language").and_then(|x| x.as_str()).unwrap_or(""),
-            data.get("theme").and_then(|x| x.as_str()).unwrap_or(""),
-            data.get("close_action").and_then(|x| x.as_str()).unwrap_or(""),
-            data.get("auto_open_browser").and_then(|x| x.as_bool()).unwrap_or(false),
-        ),
-        Command::SettingsSet { .. } => format!(
-            "已设置 {} = {}",
-            data.get("key").and_then(|x| x.as_str()).unwrap_or(""),
-            data.get("value").and_then(|x| x.as_str()).unwrap_or("")
-        ),
-    }
-}
+// ------------------------------------------------------------------ 帮助文本
 
 pub fn help_text() -> String {
     r#"DSH Launch Console 控制命令

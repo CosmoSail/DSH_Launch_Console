@@ -1,6 +1,6 @@
 [package]
 name = "dsh-launch-console"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 description = "DSH Launch Console: a native GUI launcher that starts DeepSeek Harness with a hidden terminal, opens its Web UI in the system browser, and manages DSH versions"
@@ -8,6 +8,12 @@ readme = "README.md"
 repository = "https://github.com/CosmoSail/DSH_Launch_Console"
 keywords = ["dsh", "launcher", "egui", "harness", "gui"]
 categories = ["gui", "command-line-utilities"]
+
+# 0.5.0 M1：同包 library target，供 GUI 二进制与 CLI/后续协议适配共用控制核心。
+# 不另发 crate，也不新增依赖。
+[lib]
+name = "dsh_launch_console"
+path = "src/lib.rs"
 
 [dependencies]
 # 原生 GUI（纯 Rust 渲染，不依赖 WebView）
@@ -27,6 +33,25 @@ ureq = { version = "3", features = ["json"] }
 rfd = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 0.5.0 M2：MCP stdio 协议（官方 Rust SDK）。关默认特性，只开
+# server + stdio 传输 + 工具宏（server 自带 schemars；宏在 rmcp-macros）。
+rmcp = { version = "3.15.0", default-features = false, features = [
+    "server",
+    "transport-io",
+    "macros",
+] }
+# MCP 适配器运行时（rmcp 基于 Tokio；仅开需要的特性）
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "io-std",
+    "io-util",
+    "sync",
+    "time",
+] }
+# MCP 工具入参 JSON Schema 的派生宏（rmcp server 特性本身已依赖 schemars；这里给
+# `#[derive(JsonSchema)]` 提供直接 crate 路径，版本与 rmcp 要求一致）。
+schemars = "1"
 
 [target.'cfg(windows)'.dependencies]
 # 取窗口 HWND（托盘显示/隐藏窗口需要）；版本与 eframe 0.36 一致

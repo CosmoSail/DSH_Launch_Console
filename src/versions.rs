@@ -90,7 +90,8 @@ pub fn load_cache() -> Option<VersionList> {
     }
 }
 
-pub(crate) fn save_cache(list: &VersionList) {
+/// 写版本列表缓存（GUI 在后台刷新完成后调用）。
+pub fn save_cache(list: &VersionList) {
     let tags: serde_json::Map<String, serde_json::Value> = list
         .tags
         .iter()

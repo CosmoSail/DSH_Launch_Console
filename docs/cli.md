@@ -7,7 +7,8 @@ DSH_Launch_Console.exe <命令> [参数] [--json]
 ```
 
 - 不带参数：正常打开 GUI。
-- 带子命令：进入 CLI 模式，不初始化窗口。
+- 本文的控制命令不打开窗口。0.5.0 另有 [MCP stdio 模式](mcp.md)，首参数为 `mcp`，不使用下文的 `cmd /c` 或 `--json`。
+- Agent 仅在未注册 MCP 且用户允许时用 CLI 兜底。**MCP 拒绝操作后，不得改走 CLI 重试。**
 - 默认输出**人类可读**；加 `--json` 输出单个 JSON 对象，供 agent 解析。
 - `--selftest` / `--diagnose` 保持原有含义。
 
@@ -31,7 +32,7 @@ Get-Content "$env:TEMP\ctl-out.json"
 $p.ExitCode
 ```
 
-Unix 下直接 `& "$DSH_LAUNCH_CONSOLE_BIN" ...` 即可（普通 CLI 进程，会等待）。
+Linux shell 下直接运行 `"$DSH_LAUNCH_CONSOLE_BIN" status --json`，用 `$?` 获取退出码。
 
 ## 两种运行模式
 
@@ -49,7 +50,7 @@ Unix 下直接 `& "$DSH_LAUNCH_CONSOLE_BIN" ...` 即可（普通 CLI 进程，�
 `--json` 时：
 
 ```json
-{"ok":true,"data":{...}}
+{"ok":true,"data":{}}
 ```
 
 ```json
@@ -90,12 +91,14 @@ cmd /c "`"$bin`" instance show verify-1 --json"   # 名字也可以（大小写�
 
 实例对象字段：`id` `name` `port` `profile` `version` `own_home` `home`
 `parent_id` `parent_name` `ephemeral` `created_at` `ttl_secs`
-`running` `state`(`running|starting|stopped|failed`) `url`；`show` 额外带 `token`。
+`running` `state`(`running|starting|stopped|failed`) `url`。
+
+**CLI 输出可能含凭据。** `list` 不返回认证字段；`show`、`create`、`update`、`start`、`stop` 和 `wait` 的实例详情可能含 `token`。只提取所需字段，不把原始结果写入日志或发给模型。MCP 工具结果另做脱敏。
 
 ### instance create
 
 ```powershell
-cmd /c "`"$bin`" instance create --name verify-1 --dsh-version "" --ephemeral --json"
+cmd /c "`"$bin`" instance create --name verify-1 --dsh-version `"`" --ephemeral --json"
 ```
 
 完整参数：
@@ -108,19 +111,19 @@ cmd /c "`"$bin`" instance create --name verify-1 --dsh-version "" --ephemeral --
 ```
 
 - `--name` 必填；trim 后 1~40 字符、不能有控制字符，**全局唯一（大小写不敏感）**。
-- 缺省值与 GUI 一致：端口用 `next_free_port`，profile 用设置里的 profile，
+- 缺省时自动选端口，profile 用设置里的 profile，
   版本用 `recommended_version`，id 自动分配 `instN`（避开磁盘上已有实例与数据目录）。
 - `--dsh-version ""`（空字符串）= **用全局安装那一份 DSH**，但 DSH_HOME 仍是这个
   实例自己的。验证实例推荐这样建：不用先装几百 MB 的自管版本。
-  非空版本则必须已装到该实例的自管目录。
+  `create` 和 `update` 可以保存尚未安装的非空版本；只有实际启动该实例时才检查对应版本是否已安装。更新时省略版本则保留原值。
   子命令里 `--version` 是 `--dsh-version` 的别名；只有**第一个参数**是 `--version`
   时才是"打印程序版本"。
 - `--parent` 不写时，取调用者实例 id（`DSH_LAUNCH_CONSOLE_INSTANCE`）；
   外部人工调用没有该变量，则记为无父实例。
 - `--ephemeral` 默认 TTL 30 分钟；父实例停止/删除时它的 ephemeral 后代一并清理；
   启动器启动时会清掉上次残留的 ephemeral 实例。
-- 配额：实例总数 8（不含全局实例）、同时运行 4、**嵌套最多三层**（A→B→C，全局实例不算）。
-- TTL 只支持 `s` / `m` / `h`（如 `30s`、`30m`、`1h`）；`500ms` 会报用法错误。
+- 配额：自建实例最多 8 个，同时运行最多 4 个。**根节点深度为 0，全局实例作为父节点时也占一层**。无父的 A→B→C 可建，不能再建 D；global→A→B 可建，不能再建 C。
+- TTL 仅对临时实例生效。时长可写 `30s`、`30m`、`1h` 或纯数字秒；不支持 `500ms`。
 
 ### instance update
 
@@ -164,7 +167,7 @@ cmd /c "`"$bin`" instance open inst2 --json"
 cmd /c "`"$bin`" instance wait inst2 --state running --timeout 30s --json"
 ```
 
-`start` 成功返回 `state=running` 与 `url`/`token`；超时返回 6。
+`start`、`stop` 默认等待目标状态，`--no-wait` 只表示请求已受理，不代表就绪或已停止。`wait` 默认等待 `running`，也可指定 `stopped`。默认等待 60 秒，超时返回 6；先查询状态，不要盲目重复写操作。
 `--no-browser`：这一次启动不自动打开浏览器（agent 验证时用；默认仍按设置）。
 空版本的实例用全局安装启动；非空版本必须已装到它自己的自管目录，否则返回 4。
 
@@ -190,20 +193,20 @@ cmd /c "`"$bin`" --version"
 
 ## Agent 使用示例
 
-从实例 A 里验证一次改动、再清理（空版本 = 不用先装版本）：
+仅在未注册 MCP 且用户允许时使用。下面以 Linux Bash 和 `jq` 为例，假定 GUI 已运行、全局 DSH 已安装。创建失败立即停止，避免误操作已有的同名实例：
 
-```powershell
-$bin = $env:DSH_LAUNCH_CONSOLE_BIN
-
-cmd /c "`"$bin`" instance create --name verify-a --dsh-version "" --ephemeral --json"
-cmd /c "`"$bin`" instance start verify-a --no-browser --json"
-# …验证…
-cmd /c "`"$bin`" instance delete verify-a --force --json"
+```bash
+set -eo pipefail
+bin=${DSH_LAUNCH_CONSOLE_BIN:?}
+id=$("$bin" instance create --name verify-a --dsh-version '' --ephemeral --json |
+  jq -er 'select(.ok) | .data.id | strings | select(length > 0)')
+"$bin" instance start "$id" --no-browser --json | jq -e '.ok and .data.state == "running"'
+# 在此验证；完成后只清理本次创建的 ID。
+"$bin" instance stop "$id" --json | jq -e '.ok and .data.state == "stopped"'
+"$bin" instance delete "$id" --json | jq -e '.ok'
 ```
 
-嵌套验证（A 里建 B，B 里再建 C）：B 的 agent 调用时自动带
-`DSH_LAUNCH_CONSOLE_INSTANCE=B`，所以 C 的 `parent_id=B`，三者仍是同一注册表里的平级实例。
-B 只能删 C，A 只能删 B；B 停止/删除时 C（若是 ephemeral）自动清理。
+中途失败时先查状态，核对本次创建的 ID 后再清理。无父的 A 创建 B、B 创建 C 时，A 可修改或删除后代 B 和 C，B 只能修改或删除 C；删除有后代的实例仍须 `--recursive`。
 
 ## 环境变量与技能
 
@@ -215,8 +218,7 @@ B 只能删 C，A 只能删 B；B 停止/删除时 C（若是 ephemeral）自动
 | `DSH_LAUNCH_CONSOLE_CTL` | 控制通道描述文件路径 |
 | `DSH_LAUNCH_CONSOLE_INSTANCE` | 当前实例 id（CLI 自动作为 caller / 默认 parent） |
 
-同时幂等安装 `<DSH_HOME>/skills/dsh-launcher-control/SKILL.md`（带版本标记），
-DSH 的 skills watcher 会发现它——实例里的 agent 因此知道可以调用启动器拉起同级实例。
+启动器提供 `<DSH_HOME>/skills/dsh-launcher-control/SKILL.md`，用于指导 Agent 操作。**安装 Skill 不等于注册 MCP**，请以宿主实际列出的工具为准。
 CLI 会**优先读取 `DSH_LAUNCH_CONSOLE_CTL`** 指向的描述文件；没有这个变量时才用默认的
 `%TEMP%\DSH-Launch-Console-ctl.json`（agent 的 TEMP 与启动器不同时尤其重要）。
 

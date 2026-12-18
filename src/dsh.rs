@@ -53,15 +53,22 @@ pub struct DshInstance {
     pub kill: Option<KillHandle>,
     /// 本次启动前服务日志的字节偏移：token 解析只看这之后的内容。
     pub log_offset: u64,
+    /// M5.3：本次宿主运行的实例与运行标识（仅本进程内存；停止时清理运行状态）。
+    host_instance: Option<String>,
+    host_run: Option<String>,
 }
 
 impl DshInstance {
     /// 进程是否还活着（顺带回收退出码）。
     pub fn exited(&mut self) -> Option<i32> {
-        match self.child.try_wait() {
+        let code = match self.child.try_wait() {
             Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
             _ => None,
+        };
+        if code.is_some() {
+            self.clear_host_run();
         }
+        code
     }
 
     /// 整树关闭：作业对象/killpg 优先，再逐级兜底。
@@ -70,6 +77,13 @@ impl DshInstance {
             h.kill_all();
         }
         kill_tree(self.pid);
+        self.clear_host_run();
+    }
+
+    fn clear_host_run(&mut self) {
+        if let (Some(instance), Some(run)) = (self.host_instance.take(), self.host_run.take()) {
+            crate::integration::note_host_stopped(&instance, self.pid, &run);
+        }
     }
 }
 
@@ -552,10 +566,16 @@ pub fn spawn_in(
 
     // 让实例里的 agent 知道「自己在哪个实例、可以找谁拉起同级实例」：
     // 控制面相关的环境变量由启动器注入（技能文件里也会引用它们）。
+    let mut host_run: Option<(String, String)> = None;
     if let Some(id) = instance_id {
         cmd.env("DSH_LAUNCH_CONSOLE_INSTANCE", id)
             .env("DSH_LAUNCH_CONSOLE_BIN", crate::config::launcher_bin())
             .env("DSH_LAUNCH_CONSOLE_CTL", crate::config::ctl_file());
+        // M5.3：每次宿主启动一个新的运行标识；MCP 子进程继承它，只有能证明
+        // "当前宿主真实调用只读 status"的回执才会被维护检查当作连接证明。
+        let run = crate::integration::new_host_run_token();
+        cmd.env(crate::integration::HOST_RUN_ENV, &run);
+        host_run = Some((id.to_string(), run));
     }
 
     #[cfg(windows)]
@@ -570,6 +590,11 @@ pub fn spawn_in(
         .spawn()
         .map_err(|e| trf!("启动 DSH 失败（{}）: {}", entry.node.display(), e))?;
     let pid = child.id();
+    if let Some((id, run)) = &host_run {
+        if let Err(e) = crate::integration::note_host_started(id, profile, pid, run) {
+            config::log(&format!("record host run state failed: {}", e));
+        }
+    }
     config::log(&format!(
         "spawned DSH pid={} via {} [{}] home={}",
         pid,
@@ -584,7 +609,14 @@ pub fn spawn_in(
     #[cfg(unix)]
     let kill = Some(KillHandle::Pgid(pid));
 
-    Ok(DshInstance { child, pid, kill, log_offset })
+    Ok(DshInstance {
+        child,
+        pid,
+        kill,
+        log_offset,
+        host_instance: host_run.as_ref().map(|(id, _)| id.clone()),
+        host_run: host_run.map(|(_, run)| run),
+    })
 }
 
 /// 单实例时代的入口：用默认 home 与默认日志。
@@ -596,29 +628,58 @@ pub fn spawn(entry: &DshEntry, host: &str, port: u16, profile: &str) -> Result<D
 
 // ---------------------------------------------------------------- 启动器技能
 
+/// 本程序注入的 SKILL.md 版本标记前缀（用来区分「我们的文件」与同名自定义内容）。
+const SKILL_MARKER_PREFIX: &str = "<!-- dsh-launch-console-skill v";
+
 /// 给这个 DSH_HOME 幂等安装「启动器控制」技能。
 ///
 /// DSH 会扫描 `<DSH_HOME>/skills/`（带 watcher），所以实例里的 agent 新建会话后
 /// 就能发现它——从而知道「可以调用启动器拉起同级实例做修改验证」。
 /// 写失败只返回错误，调用方记日志即可，绝不影响启动。
+///
+/// 规则：
+/// - 幂等：文件内容已是当前版本时不重写；
+/// - 覆盖升级：文件以我们的版本标记开头（旧版本）时，替换成当前版本；
+/// - 保护用户文件：同名目录里已有非本程序生成的自定义内容时，绝不覆盖。
 pub fn install_launcher_skill(home: &Path) -> Result<(), String> {
     let dir = home.join("skills").join("dsh-launcher-control");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| trf!("创建技能目录失败 {}: {}", dir.display(), e))?;
     let path = dir.join("SKILL.md");
     let content = format!(
-        "<!-- dsh-launch-console-skill v{} -->\n{}",
+        "{}{} -->\n{}",
+        SKILL_MARKER_PREFIX,
         env!("CARGO_PKG_VERSION"),
         LAUNCHER_SKILL_BODY
     );
-    let same = std::fs::read_to_string(&path)
-        .map(|old| old == content)
-        .unwrap_or(false);
-    if !same {
-        std::fs::write(&path, &content)
-            .map_err(|e| trf!("写入技能文件失败 {}: {}", path.display(), e))?;
-        config::log(&format!("installed launcher control skill: {}", path.display()));
+    match std::fs::read_to_string(&path) {
+        Ok(old) => {
+            if old == content {
+                return Ok(()); // 幂等：已是当前版本
+            }
+            if !old.starts_with(SKILL_MARKER_PREFIX) {
+                // 同名但非本程序生成的用户文件：保护，不覆盖
+                config::log(&format!(
+                    "skip launcher control skill (custom content kept): {}",
+                    path.display()
+                ));
+                return Ok(());
+            }
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            // 读不了（权限/非 UTF-8 等）：按未知内容保护，不动它
+            config::log(&format!(
+                "skip launcher control skill (cannot read existing file: {}): {}",
+                e,
+                path.display()
+            ));
+            return Ok(());
+        }
+        Err(_) => {}
     }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| trf!("创建技能目录失败 {}: {}", dir.display(), e))?;
+    std::fs::write(&path, &content)
+        .map_err(|e| trf!("写入技能文件失败 {}: {}", path.display(), e))?;
+    config::log(&format!("installed launcher control skill: {}", path.display()));
     Ok(())
 }
 
@@ -632,57 +693,84 @@ description: 你运行在一个由 DSH Launch Console 管理的 DSH 实例里；
 你所在的 DSH 实例由 **DSH Launch Console** 拉起。启动器是唯一控制面，
 所有实例在同一个扁平注册表里；`parent_id` 只记录"谁拉起的我"，不构成层级。
 
-## 环境变量（启动器已注入）
+## 先看工具（MCP 优先）
 
-- `DSH_LAUNCH_CONSOLE_BIN`：启动器 exe 的完整路径
-- `DSH_LAUNCH_CONSOLE_CTL`：控制通道描述文件（`%TEMP%\DSH-Launch-Console-ctl.json`）
-- `DSH_LAUNCH_CONSOLE_INSTANCE`：你当前所在实例的 id
+启动器可由宿主注册为 MCP 工具（stdio：`<启动器 exe> mcp`）。宿主显示的工具名可能带前缀，
+以你实际看到的工具列表为准；下文用原始名（下划线对应 CLI 的子命令空格）。
 
-## 常用命令（PowerShell）
+工具：`status`、`instance_list`、`instance_show`、`instance_create`、`instance_update`、
+`instance_delete`、`instance_start`、`instance_stop`、`instance_open`、`instance_wait`、
+`settings_get`、`settings_set`。
 
-**注意**：启动器是 GUI 子系统程序，PowerShell 直接 `& $env:DSH_LAUNCH_CONSOLE_BIN ...`
-不会等待、拿不到退出码，输出也可能丢。Windows 下用 `cmd /c` 包一层：
+- **默认只读**：宿主只用 `mcp` 启动时，只有只读工具可用：`status`、`instance_list`、
+  `instance_show`、`instance_wait`、`settings_get`。写工具（create/update/delete/start/stop/open、
+  settings_set）会被拒绝（业务码 4）。
+- **写操作要宿主显式授权**：只有宿主以 `mcp --allow-write` 启动，写工具才可用。工具参数不能自授权；
+  不要尝试用参数、环境变量或其它通道伪造身份/权限。
+- 身份由宿主启动环境绑定，不能由工具参数指定；MCP 返回不含凭据，实例详情不返回本机目录等敏感字段。
+  要打开实例界面用 `instance_open`，不要索取 token 或带认证参数的 URL。
+
+**Skill 存在不等于已注册**：工具列表里没有这些工具（允许前缀）时才算未注册，才可走 CLI 兜底。
+工具存在但调用被拒（业务码 4 等）时，不得换用 CLI 或其它通道重试；如实报告拒绝原因。
+
+## 标准流程（有工具时）
+
+1. 先 `status` 看启动器状态与版本；需要时 `instance_list` / `instance_show`。
+2. 建**临时隔离实例**：`instance_create`，`name` 用本次任务专属名字，`ephemeral: true`（默认 30 分钟 TTL），
+   `dsh_version: ""` 用全局安装的一份（不必先装大版本）；需要时给 `ttl`（如 `30m`）。
+3. **无浏览器启动并等就绪**：`instance_start`（`no_wait` 缺省 false 会自动等待；可给 `timeout`，如 `60s`），
+   通常带 `no_browser: true`；也可随后 `instance_wait` 查询。
+4. 在临时实例里验证改动/做对比，记录本次创建的实例 ID/名字。
+5. **只清理本次所建 ID**：`instance_delete`（运行中要 `force`，有子实例要 `recursive`，按规则显式给出）。
+   不要删除或修改用户/其它来源的实例；全局实例永远不可删。
+
+## 等待、超时与拒绝
+
+- 等待超时（业务码 6）或断线后：先用 `status` / `instance_show` / `instance_wait` 查询当前状态，再决定下一步；
+  不要自动重放写操作。
+- 被拒绝（业务码 2/3/4/5）：如实报告；绝不换通道重试，也不要反复重试同一个拒绝。
+- 写工具返回 4（未授权 / 身份失效 / 无权操作）：不重试、不自授权；提示用户需要宿主以
+  `mcp --allow-write` 启动，且身份由启动上下文提供。
+
+## 权限与配额（服务端最终校验）
+
+- 只能修改/删除自己创建的后代实例；不能改/删自己、祖先或无关实例。
+- 全局实例不可删除、改名、改版本或主目录。
+- 删除运行中的实例必须 `force`；有子实例必须 `recursive`；删除只删启动器自管目录，自定义 `home` 保留。
+- 自建实例上限 8、同时运行 4、嵌套 3 层；`ephemeral` 默认 30 分钟，父停/删除/重启会按现有行为清理。
+- 实例名全局唯一（大小写不敏感），不要与已有实例重名。
+
+## CLI 兜底（仅当 MCP 工具未注册时）
+
+**注意**：启动器是 GUI 子系统程序，Windows 下 PowerShell 直接 `& $env:DSH_LAUNCH_CONSOLE_BIN ...`
+不会等待、拿不到退出码，输出也可能丢。Windows 必须用 `cmd /c` 包一层，或
+`Start-Process -Wait -PassThru -NoNewWindow -RedirectStandardOutput <文件>` 等能**等待退出码**的方式。
+Unix 下直接 `& "$DSH_LAUNCH_CONSOLE_BIN" ...` 即可（普通 CLI 进程，会等待）。
 
 ```powershell
 $bin = $env:DSH_LAUNCH_CONSOLE_BIN
 
-# 看状态 / 实例树
+# 看状态 / 实例树（JSON 输出，等待退出码）
 cmd /c "`"$bin`" status --json"
 cmd /c "`"$bin`" instance list --tree --json"
 
-# 拉一个临时同级实例做验证：空版本 = 用全局安装，不必先装几百 MB 的版本
+# 创建临时隔离实例（空版本 = 用全局安装）
 cmd /c "`"$bin`" instance create --name verify-1 --dsh-version "" --ephemeral --json"
-cmd /c "`"$bin`" instance start verify-1 --no-browser --json"
+cmd /c "`"$bin`" instance start verify-1 --no-browser --timeout 60s --json"
 
-# 验证完自己删掉
+# 验证完只删本次所建 ID
 cmd /c "`"$bin`" instance delete verify-1 --force --json"
 ```
 
-也可以用 `Start-Process -Wait -PassThru -NoNewWindow -RedirectStandardOutput <文件>` 拿输出与退出码。
-Unix 下直接 `& "$DSH_LAUNCH_CONSOLE_BIN" ...` 即可（普通 CLI 进程，会等待）。
+JSON 输出为 `{"ok":true,"data":{...}}` 或 `{"ok":false,"error":{"code":4,"message":"..."}}`；
+退出码：0 成功 / 2 用法错 / 3 找不到实例 / 4 校验或冲突 / 5 启动器未运行 / 6 超时。
+CLI 与 MCP 共用同一套控制核心与业务规则；工具已被拒绝时同样不得改用 CLI 重试。
 
-## 返回格式与退出码
+## 环境变量（启动器已注入）
 
-加 `--json` 时输出单个 JSON 对象：
-
-```json
-{"ok":true,"data":{...}}
-{"ok":false,"error":{"code":4,"message":"..."}}
-```
-
-退出码：0 成功 / 2 用法错 / 3 找不到实例 / 4 校验或冲突 /
-5 启动器未运行 / 6 超时。
-
-## 安全规则（必须遵守）
-
-- 只能修改/删除**自己创建的后代**实例；不能改/删自己、祖先或无关实例。
-  这是防误操作，不是安全边界（同一用户可改环境变量）。
-- 全局实例永远不能删除，名字 / 版本 / 主目录也不能改。
-- 删除正在运行的实例必须加 `--force`；有子实例时必须加 `--recursive`。
-- 删除只删启动器自管目录；自定义 `home` 不会被删（JSON 里有 `custom_home_kept`）。
-- 验证用的实例优先用 `--ephemeral`（默认 30 分钟 TTL），完成后主动删除。
-- 不要用 `--keep-data` 留垃圾；不要修改用户的其它实例。
-- 实例名全局唯一（大小写不敏感），不要与已有实例重名。
+- `DSH_LAUNCH_CONSOLE_BIN`：启动器 exe 的完整路径
+- `DSH_LAUNCH_CONSOLE_CTL`：控制通道描述文件（`%TEMP%\DSH-Launch-Console-ctl.json`）
+- `DSH_LAUNCH_CONSOLE_INSTANCE`：你当前所在实例的 id（身份只由启动环境决定，不能通过参数修改）
 "#;
 
 // ---------------------------------------------------------------- token
@@ -769,5 +857,65 @@ mod tests {
         all.extend_from_slice(fresh);
         // 直接测解析函数需要文件，这里验证语义：偏移之后才可见
         assert!(off as usize <= all.len());
+    }
+
+    #[test]
+    fn launcher_skill_install_is_idempotent_and_protects_custom_content() {
+        let root = std::env::temp_dir().join("dsh-skill-install-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+
+        // 首次安装：写入带当前版本标记的内容
+        install_launcher_skill(&home).unwrap();
+        let path = home.join("skills").join("dsh-launcher-control").join("SKILL.md");
+        let first = std::fs::read_to_string(&path).unwrap();
+        assert!(first.starts_with(&format!(
+            "<!-- dsh-launch-console-skill v{} -->\n",
+            env!("CARGO_PKG_VERSION")
+        )));
+
+        // 再装一次：内容不变（幂等）
+        install_launcher_skill(&home).unwrap();
+        assert_eq!(first, std::fs::read_to_string(&path).unwrap());
+
+        // 旧版本（仍带我们的标记）：升级覆盖为当前内容
+        std::fs::write(&path, "<!-- dsh-launch-console-skill v0.0.1 -->\nold\n").unwrap();
+        install_launcher_skill(&home).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+
+        // 同名自定义内容（无我们的标记）：保护，不覆盖
+        let custom = "# 我自己的技能\n不要覆盖\n";
+        std::fs::write(&path, custom).unwrap();
+        install_launcher_skill(&home).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), custom);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launcher_skill_body_teaches_required_rules() {
+        let body = LAUNCHER_SKILL_BODY;
+        for needle in [
+            "默认只读",
+            "mcp --allow-write",
+            "工具名可能带前缀",
+            "Skill 存在不等于已注册",
+            "ephemeral",
+            "instance_create",
+            "instance_start",
+            "instance_wait",
+            "instance_delete",
+            "instance_open",
+            "no_browser",
+            "只清理本次所建 ID",
+            "不得换用 CLI",
+            "仅当 MCP 工具未注册时",
+            "等待退出码",
+            "不要自动重放写操作",
+            "业务码 4",
+            "全局实例不可删除",
+        ] {
+            assert!(body.contains(needle), "Skill 缺少要点：{needle}");
+        }
     }
 }

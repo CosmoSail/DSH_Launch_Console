@@ -66,7 +66,7 @@ if ($Only -in @('all', 'linux')) {
   Remove-Item $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
   New-Item -ItemType Directory -Force -Path (Join-Path $stage 'src') | Out-Null
   Copy-Item $common $stage -Force
-  Copy-Item 'src\*' (Join-Path $stage 'src') -Force
+  Copy-Item 'src\*' (Join-Path $stage 'src') -Recurse -Force
   # README screenshots: without them the README in the tarball has broken images
   Copy-Item 'docs' $stage -Recurse -Force
 
