@@ -14,6 +14,7 @@ use crate::dsh;
 use crate::i18n::{self, Lang};
 use crate::icon;
 use crate::instances;
+use crate::integration;
 use crate::settings::{self, CloseAction, Settings, ThemeMode};
 use crate::versions::{self, Installed, VersionList};
 use crate::webui;
@@ -40,12 +41,14 @@ struct InstItem {
     registration: registration::RegistrationUi,
     maintenance: maintenance::Maintenance,
     log: run_log::RunLog,
+    log_open: bool,
+    log_scroll: bool,
 }
 
 impl InstItem {
     fn new(cfg: settings::InstanceConfig) -> Self {
         Self { inst: instances::Instance::new(cfg), registration: Default::default(),
-            maintenance: Default::default(), log: Default::default() }
+            maintenance: Default::default(), log: Default::default(), log_open: false, log_scroll: false }
     }
 }
 
@@ -430,6 +433,18 @@ impl App {
         // 迁移只发生在内存里——不写回的话文件一直是旧形态，用户看不到自己的实例
         // 配置长什么样，手工改也无从下手。这里写一次，之后只在真的有改动时再写。
         app.persist_instances();
+        // 启动时按实例的 MCP 模式自动尝试注册：全局实例固定允许写入并自动注册
+        // （旧的只读记录会走权限变更事务升级；即使被解除，下次启动也会自动恢复 Write）。
+        // 子实例保持三态；Off 不自动重拉。
+        for idx in 0..app.insts.len() {
+            if app.insts[idx].inst.cfg.mcp_mode() == settings::McpMode::Off {
+                continue;
+            }
+            let snapshot = app.settings.clone();
+            let cfg = app.insts[idx].inst.cfg.clone();
+            let ctx = cc.egui_ctx.clone();
+            app.insts[idx].registration.auto_apply(&snapshot, &cfg, true, &ctx);
+        }
 
         // 本地控制通道：只绑 127.0.0.1 的临时端口，描述文件写 %TEMP%
         // 库不认识 egui：把「叫醒 UI 线程」作为回调注入（收到请求时 request_repaint）
@@ -488,6 +503,12 @@ impl App {
 
     /// 把实例配置的改动写回设置并落盘。
     fn persist_instances(&mut self) -> bool {
+        // 全局实例的 MCP 固定 Write：内存旧值/手工改值在持久化前统一修复。
+        for item in &mut self.insts {
+            if item.inst.cfg.is_global() {
+                item.inst.cfg.mcp = Some(settings::McpMode::Write);
+            }
+        }
         let changed: Vec<_> = self.insts.iter().enumerate().filter_map(|(idx, item)| {
             let cfg = &item.inst.cfg;
             let old = self.settings.instances.iter().find(|old| old.id == cfg.id)?;
@@ -575,13 +596,44 @@ impl App {
         let taken = config::existing_instance_ids();
         let used_ids: Vec<String> =
             self.insts.iter().map(|i| i.inst.cfg.id.clone()).collect();
-        // 自建实例只用自管版本，所以新建就带一个版本号（已装的最新那个，否则 npm 上的 latest）
         let version = draft.version.clone();
+        let custom_home = draft.custom_home();
+        let chosen_profile = draft.chosen_profile();
+        let mcp_mode = draft.mcp;
+        // 新建后就把「启动器控制」技能放进它的 DSH_HOME（幂等，失败只记日志）
         let idx = {
             // 先算出配置再推入：new_instance 需要看当前列表来挑端口
-            let cfg = settings.new_instance(name, version, |id| {
+            let mut cfg = settings.new_instance(name, version, |id| {
                 !used_ids.iter().any(|u| u == id) && !taken.contains(&config::safe_slug(id))
             });
+            // 0.5.1：子实例默认使用自己的独立 DSH_HOME（instances/<id>/home）；
+            // 可自定义路径；不同实例（含全局）不得共享 HOME；Profile 同 HOME 内唯一。
+            if let Some(home) = custom_home {
+                if home.is_empty() {
+                    self.toast = Some((tr!("请填写 DSH_HOME 路径").into(), true));
+                    return;
+                }
+                cfg.home = home;
+                cfg.own_home = false;
+            }
+            if let Err(e) = self.settings.validate_home_for_instance(&cfg.resolved_home(), Some(&cfg.id)) {
+                self.toast = Some((e, true));
+                return;
+            }
+            if let Some(profile) = chosen_profile {
+                cfg.profile = profile;
+            }
+            if let Err(e) = self.settings.validate_profile_for_home(&cfg.resolved_home(), &cfg.profile, Some(&cfg.id)) {
+                self.toast = Some((e, true));
+                return;
+            }
+            cfg.mcp = Some(mcp_mode);
+            // 新建时尽力用官方机制初始化唯一 Profile：自定义 HOME 未初始化 / 尚无可用 DSH 时延后，
+            // 启动或安装完成后会重试；真实初始化失败则中止创建并给出原因。
+            if let Err(e) = integration::ensure_profile_on_create(&cfg) {
+                self.toast = Some((e, true));
+                return;
+            }
             let port = cfg.port;
             config::log(&format!(
                 "new instance {} on port {} version={}",
@@ -598,10 +650,15 @@ impl App {
         let saved = self.persist_instances();
         let item = &mut self.insts[idx];
         if saved {
-            item.registration.created(&self.settings, &item.inst.cfg, draft.opt_in_for(&item.inst.cfg), &self.egui_ctx);
+            item.registration.created(&self.settings, &item.inst.cfg, &self.egui_ctx);
         }
-        // 新建后就把「启动器控制」技能放进它的 DSH_HOME（幂等，失败只记日志）
         let _ = dsh::install_launcher_skill(&self.insts[idx].inst.cfg.resolved_home());
+        if saved && mcp_mode != settings::McpMode::Off {
+            let snapshot = self.settings.clone();
+            let ctx = self.egui_ctx.clone();
+            let item = &mut self.insts[idx];
+            item.registration.auto_apply(&snapshot, &item.inst.cfg, false, &ctx);
+        }
         let port = self.insts[idx].inst.cfg.port;
         self.toast = Some(if saved { (trf!("已新建实例（端口 {}）", port), false) }
             else { (tr!("实例未能保存，未启用自动注册。请检查数据目录。").into(), true) });
@@ -644,8 +701,13 @@ impl App {
                         // 如果这个实例正用着它，清掉版本号，让它回到"没版本"状态
                         // （界面会引导去装一个，而不是留着一个指向空目录的版本号）
                         if let Some(i) = self.insts.iter_mut().find(|i| i.inst.cfg.id == id) {
-                            if i.inst.cfg.version.trim() == version {
-                                i.inst.cfg.version.clear();
+                            if matches!(
+                                i.inst.cfg.install_state(),
+                                settings::DshInstallState::Managed { version: ref v }
+                                    if v.trim() == version
+                            ) {
+                                // 卸载当前 managed 版本后明确回到「未安装」，不再把空串当全局回退。
+                                i.inst.cfg.set_install_none();
                             }
                         }
                         self.persist_instances();
@@ -810,20 +872,14 @@ impl App {
         let host = self.host();
         let Some(item) = self.insts.get(idx) else { return };
         let name = item.inst.cfg.name.clone();
-        let want_version = item.inst.cfg.version.trim().to_string();
-
-        // 空版本 = 用**全局安装**那一份 DSH，但数据目录仍是这个实例自己的。
-        // 这是 CLI 低成本验证实例的默认做法（不必先装几百 MB 的自管版本）；
-        // 非空版本则必须已装到该实例的自管目录（见下面的后台安装分支）。
-
-        // 指定了版本但自管目录里没装 → 先在后台装，装完自动接着启动。
-        // 这个版本本来就是实例配置里选好的，所以不需要再"选用"（then_use = false）。
-        if !want_version.is_empty()
-            && dsh::installed_managed_version(&self.insts[idx].inst.cfg.id, &want_version).is_none()
-        {
-            self.install_version_for(idx, ctx, want_version, false);
+        // 正在安装：保持现状（不重复启动；装完由版本页的安装流程接着启动）。
+        if item.inst.installing.is_some() {
             return;
         }
+
+        // 安装状态是三态：None 明确未安装（不回落全局、不启动）；Global 用全局安装；
+        // Managed(version) 必须已装到该实例自管目录。未安装时只提示，不自动下载，
+        // 安装入口在「版本」页或 `instance_install`（用户明确安装后由启动流程接入）。
 
         let item = &mut self.insts[idx];
         let port = item.inst.cfg.port;
@@ -857,13 +913,13 @@ impl App {
         if item.inst.phase == instances::Phase::Starting {
             return; // 启动中，忽略重复点击
         }
-        item.registration.trigger(&self.settings, &item.inst.cfg, ctx);
-        item.maintenance.before_start(&self.settings, &item.inst.cfg, ctx, item.registration.busy());
+        if !dsh::instance_dsh_installed(&item.inst.cfg) {
+            self.toast = Some((dsh_missing_message().to_string(), true));
+            return;
+        }
 
-        let version = want_version.clone();
-        let version = if version.is_empty() { None } else { Some(version) };
         let owner = self.insts[idx].inst.cfg.id.clone();
-        let entry = match dsh::resolve_entry_for(&owner, version.as_deref()) {
+        let entry = match dsh::resolve_entry_for_instance(&self.insts[idx].inst.cfg) {
             Ok(e) => e,
             Err(msg) => {
                 self.insts[idx].inst.phase = instances::Phase::Failed(msg.clone());
@@ -871,6 +927,27 @@ impl App {
                 return;
             }
         };
+        // 先确保 Profile 真实存在（旧坏实例自愈 / 新实例补建），再触发 MCP 自动注册与启动；
+        // 初始化失败给出明确原因，不启动半成品。
+        if let Err(e) = integration::ensure_profile_ready(&entry, &self.insts[idx].inst.cfg) {
+            let msg = trf!("初始化实例 Profile 失败：{}", e);
+            self.insts[idx].inst.phase = instances::Phase::Failed(msg.clone());
+            self.toast = Some((msg, true));
+            return;
+        }
+        {
+            let item = &mut self.insts[idx];
+            if item.inst.cfg.mcp_mode() != settings::McpMode::Off {
+                item.registration
+                    .auto_apply(&self.settings, &item.inst.cfg, true, ctx);
+            }
+            item.maintenance.before_start(
+                &self.settings,
+                &item.inst.cfg,
+                ctx,
+                item.registration.busy(),
+            );
+        }
         config::log(&format!(
             "starting instance {} on port {} via {} [{}]",
             name, port, entry.entry.display(), entry.source
@@ -1272,12 +1349,12 @@ impl App {
                             // 「装到自管目录」是"我要这个实例跑这个版本"：装完就切过去，
                             // 别让用户再点一次（否则界面还显示"全局安装"，像是没生效）。
                             for idx in &use_it {
-                                self.insts[*idx].inst.cfg.version = ver.clone();
+                                self.insts[*idx].inst.cfg.set_managed_version(ver.clone());
                             }
                             if !use_it.is_empty() {
                                 self.persist_instances();
                             }
-                            // 装完**接着启动**：用户点的是「启动」/「装到自管目录」，
+                            // 装完**接着启动**：用户明确在「版本」页点了安装，
                             // 不该让他再点一次。安装要几分钟（实测 0.1.7-rc.1 约 220 秒），
                             // 中途让「启动」可点会在 npm 还没写完时就把进程拉起来
                             // ——所以安装期间那个按钮是禁用的，这里补上后半程。
@@ -1293,8 +1370,14 @@ impl App {
                             for idx in waiting {
                                 let item = &mut self.insts[idx];
                                 item.log.launcher(&item.inst.cfg, Level::Error, &e);
-                                if item.inst.cfg.version == ver {
-                                    item.registration.trigger(&self.settings, &item.inst.cfg, ctx);
+                                if matches!(
+                                    item.inst.cfg.install_state(),
+                                    settings::DshInstallState::Managed { version: ref v }
+                                        if v == &ver
+                                )
+                                    && item.inst.cfg.mcp_mode() != settings::McpMode::Off
+                                {
+                                    item.registration.auto_apply(&self.settings, &item.inst.cfg, true, ctx);
                                 }
                             }
                             self.toast = Some((trf!("安装 DSH {} 失败", ver), true));
@@ -1530,17 +1613,9 @@ impl control::Backend for App {
         };
         {
             let cfg = &self.insts[idx].inst.cfg;
-            let v = cfg.version.trim();
-            // 空版本 = 用全局安装那一份（配自己的 DSH_HOME），允许启动；
-            // 非空版本必须已装到该实例的自管目录（CLI 不是安装入口）。
-            if !cfg.is_global()
-                && !v.is_empty()
-                && dsh::installed_managed_version(&cfg.id, v).is_none()
-            {
-                return Err(control::CtlError::new(
-                    control::EXIT_CONFLICT,
-                    format!("版本 {} 还没装到这个实例的自管目录", v),
-                ));
+            // 统一启动前置校验（三态语义/未安装不回落全局/业务码 4）。
+            if let Some(e) = control::start_precondition_error(cfg) {
+                return Err(e);
             }
         }
         if no_browser {
@@ -1635,6 +1710,22 @@ impl control::Backend for App {
         self.egui_ctx.request_repaint();
     }
 
+    fn mcp_apply(
+        &mut self,
+        cfg: &settings::InstanceConfig,
+    ) -> Result<Option<crate::integration::RegistrationResult>, control::CtlError> {
+        // GUI 线程不能阻塞在注册命令上：改为后台任务，状态/结果由 MCP 面板轮询显示。
+        if let Some(idx) = self.insts.iter().position(|i| i.inst.cfg.id == cfg.id) {
+            self.insts[idx].inst.cfg = cfg.clone();
+            let snapshot = self.settings.clone();
+            let egui_ctx = self.egui_ctx.clone();
+            let item = &mut self.insts[idx];
+            item.registration
+                .auto_apply(&snapshot, &item.inst.cfg, false, &egui_ctx);
+        }
+        Ok(None)
+    }
+
     fn settings_changed(&mut self) {
         // url/profile 是全局实例的镜像：同步 settings 与 GUI 内存两边，
         // 否则下一次 persist_instances() 会用旧实例配置把它们覆盖回去。
@@ -1649,6 +1740,7 @@ impl control::Backend for App {
             if let Some(item) = self.insts.iter_mut().find(|i| i.inst.cfg.is_global()) {
                 item.inst.cfg.port = g.port;
                 item.inst.cfg.profile = g.profile.clone();
+                item.inst.cfg.mcp = Some(settings::McpMode::Write);
             }
         }
         i18n::set(if self.cjk_available { self.settings.language } else { Lang::En });
@@ -2105,10 +2197,10 @@ impl App {
                 "{}:{} · {} · {}",
                 self.host(),
                 item.inst.cfg.port,
-                version_text(item.inst.configured_version(), global_ver.as_deref()),
+                version_text_for(&item.inst.cfg, global_ver.as_deref()),
                 item.inst.status_text()
             );
-            let summary = format!(":{} · {}", item.inst.cfg.port, version_text(item.inst.configured_version(), global_ver.as_deref()));
+            let summary = format!(":{} · {}", item.inst.cfg.port, version_text_for(&item.inst.cfg, global_ver.as_deref()));
             if sidebar_item(ui, selected, tr!("全局实例"), &summary, &hint, dot) {
                 picked = Some(gidx);
             }
@@ -2149,7 +2241,7 @@ impl App {
                             "{}:{} · {} · {}",
                             self.host(),
                             item.inst.cfg.port,
-                            version_text(item.inst.configured_version(), global_ver.as_deref()),
+                            version_text_for(&item.inst.cfg, global_ver.as_deref()),
                             item.inst.status_text()
                         );
                         let hint = if item.inst.cfg.ephemeral {
@@ -2157,7 +2249,7 @@ impl App {
                         } else {
                             hint
                         };
-                        let summary = format!(":{} · {}", item.inst.cfg.port, version_text(item.inst.configured_version(), global_ver.as_deref()));
+                        let summary = format!(":{} · {}", item.inst.cfg.port, version_text_for(&item.inst.cfg, global_ver.as_deref()));
                         if sidebar_item(ui, selected, &item.inst.cfg.name, &summary, &hint, dot) {
                             picked = Some(idx);
                         }
@@ -2278,6 +2370,8 @@ impl App {
         let live = running || starting;
         let installing = inst.installing.is_some();
         let stoppable = inst.stoppable();
+        let installed = dsh::instance_dsh_installed(&inst.cfg);
+        let missing_dsh = dsh_missing_for_overview(running, starting, installing, installed);
 
         // —— 状态卡 ——
         card(ui, |ui| {
@@ -2305,7 +2399,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = GAP_L;
                 ui.add(egui::Label::new(egui::RichText::new(inst.url(&host)).monospace().color(theme::text())).wrap());
                 ui.label(egui::RichText::new(format!("Profile: {}", inst.cfg.profile_or_default())).size(FS_AUX).color(theme::dim()));
-                ui.label(egui::RichText::new(format!("DSH {}", version_text(inst.configured_version(), global_ver.as_deref()))).size(FS_AUX).color(theme::dim()));
+                ui.label(egui::RichText::new(format!("DSH {}", version_text_for(&inst.cfg, global_ver.as_deref()))).size(FS_AUX).color(theme::dim()));
                 if inst.cfg.is_global() {
                     ui.label(
                         egui::RichText::new(tr!("（固定）"))
@@ -2325,7 +2419,7 @@ impl App {
 
             ui.add_space(GAP_XS);
             ui.horizontal_wrapped(|ui| {
-                let can_start = !starting && !installing;
+                let can_start = !starting && !installing && !missing_dsh;
                 let start_label = if starting {
                     tr!("启动中…")
                 } else if running {
@@ -2354,15 +2448,18 @@ impl App {
                     if theme::is_dark() { tide::outline(ui, &start, if live { theme::accent() } else { theme::ok() }); }
                     tide::action(ui, &start, start_label, if running { tide::Glyph::Open } else { tide::Glyph::Play }, egui::Color32::WHITE);
                 }
-                if start.on_hover_text(if installing {
-                        tr!("正在安装这个版本，装好会自动启动")
-                    } else if live {
-                        tr!("已在运行：再点只会在浏览器新开一个 Web UI，不会重复起服务")
-                    } else {
-                        tr!("隐藏终端启动这个实例")
-                    })
-                    .clicked()
-                {
+                let start = if missing_dsh {
+                    start.on_disabled_hover_text(dsh_missing_message())
+                } else {
+                    start.on_hover_text(if installing {
+                            tr!("正在安装这个版本，装好会自动启动")
+                        } else if live {
+                            tr!("已在运行：再点只会在浏览器新开一个 Web UI，不会重复起服务")
+                        } else {
+                            tr!("隐藏终端启动这个实例")
+                        })
+                };
+                if start.clicked() {
                     self.pending_inst_act = Some((idx, if running { InstanceAct::OpenUi } else { InstanceAct::Start }));
                 }
 
@@ -2415,6 +2512,14 @@ impl App {
                     );
                 }
             });
+            if missing_dsh {
+                ui.add_space(GAP_XS);
+                ui.label(
+                    egui::RichText::new(dsh_missing_message())
+                        .size(FS_AUX)
+                        .color(theme::warn()),
+                );
+            }
         });
 
         ui.add_space(GAP_M);
@@ -2434,8 +2539,7 @@ impl App {
             // profile 不再直接改：交给 profile_combo 里的输入框，避免两处同时可变借用
             let profile = inst.cfg.profile.clone();
             // 版本在概览里只读（改它去「版本」分段），所以不需要可变副本
-            let mut home = inst.cfg.home.clone();
-            let mut own_home = inst.cfg.own_home;
+            let home = inst.cfg.home.clone();
             let mut changed: Option<(&'static str, String)> = None;
             // 全局实例：名字 / 版本 / 主目录都固定，不给改
             let is_global = inst.cfg.is_global();
@@ -2511,8 +2615,8 @@ impl App {
                     ui.label(egui::RichText::new(tr!("DSH 版本")).size(FS_AUX));
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(version_text(
-                                inst.configured_version(),
+                            egui::RichText::new(version_text_for(
+                                &inst.cfg,
                                 global_ver.as_deref(),
                             ))
                             .size(FS_AUX)
@@ -2535,33 +2639,40 @@ impl App {
                             ui.add(egui::Label::new(egui::RichText::new(&path).size(FS_AUX)).truncate())
                                 .on_hover_text(path);
                         } else {
+                            let mut custom = !inst.cfg.home.trim().is_empty();
                             if ui
-                                .checkbox(
-                                    &mut own_home,
-                                    tr!("给这个实例单独一份 DSH_HOME"),
-                                )
+                                .checkbox(&mut custom, tr!("单独指定 DSH_HOME"))
                                 .on_hover_text(tr!(
-                                    "开：这个实例有自己的 profile 与数据目录，多实例互不干扰。关：与其它实例共用 ~/.dsh"
+                                    "开：使用自定义 DSH_HOME；关：使用启动器为该实例分配的默认路径（instances/<id>/home）。同一 DSH_HOME 下每个实例的 Profile 必须唯一。"
                                 ))
                                 .changed()
                             {
-                                changed =
-                                    Some(("own_home", if own_home { "1" } else { "0" }.to_string()));
+                                if custom {
+                                    let current = inst.cfg.resolved_home().display().to_string();
+                                    changed = Some(("home", current));
+                                } else {
+                                    changed = Some(("home", String::new()));
+                                }
                             }
-                            let shown = if home.trim().is_empty() {
-                                inst.home().display().to_string()
+                            if !inst.cfg.home.trim().is_empty() {
+                                let mut edit = home.clone();
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut edit)
+                                            .desired_width(field_width)
+                                            .hint_text(tr!("自定义 DSH_HOME 路径")),
+                                    )
+                                    .changed()
+                                {
+                                    changed = Some(("home", edit));
+                                }
                             } else {
-                                home.clone()
-                            };
-                            if ui
-                                .add(
-                                    egui::TextEdit::singleline(&mut home)
-                                        .desired_width(field_width)
-                                        .hint_text(shown),
-                                )
-                                .changed()
-                            {
-                                changed = Some(("home", home.clone()));
+                                let path = inst.cfg.resolved_home().display().to_string();
+                                ui.label(
+                                    egui::RichText::new(format!("{}: {}", tr!("当前默认路径"), path))
+                                        .size(FS_SMALL)
+                                        .color(theme::dim()),
+                                );
                             }
                         }
                     });
@@ -2576,7 +2687,23 @@ impl App {
 
             ui.add_space(GAP_S);
             ui.separator();
-            item.registration.show(ui, &self.settings, &inst.cfg, editing || installing, &mut item.maintenance);
+            let reg_action = item.registration.show(
+                ui,
+                &self.settings,
+                &inst.cfg,
+                editing || installing,
+                &mut item.maintenance,
+            );
+            match reg_action {
+                Some(registration::UiAction::SetMode(mode)) => {
+                    self.pending_inst_act = Some((idx, InstanceAct::SetMcpMode(mode)));
+                }
+                Some(registration::UiAction::OpenLog) => {
+                    item.log_open = true;
+                    item.log_scroll = true;
+                }
+                None => {}
+            }
 
             if !is_global {
                 ui.add_space(GAP_M);
@@ -2598,15 +2725,25 @@ impl App {
         // —— 日志 ——
         let inst_name = display_name(&inst.cfg).to_owned();
         card(ui, |ui| {
-            egui::CollapsingHeader::new(
+            let log_resp = egui::CollapsingHeader::new(
                 egui::RichText::new(trf!("{} 的运行日志", inst_name))
                     .size(FS_BODY)
                     .color(theme::text()),
             )
+            .id_salt(("run-log", inst.cfg.id.as_str()))
             .default_open(false)
+            .open(Some(item.log_open))
             .show(ui, |ui| {
                 item.log.show(ui, &self.settings, &inst.cfg);
             });
+            if log_resp.header_response.clicked() {
+                item.log_open = !item.log_open;
+            }
+            if item.log_scroll {
+                item.log_scroll = false;
+                item.log_open = true;
+                log_resp.header_response.scroll_to_me(Some(egui::Align::Center));
+            }
         });
     }
 
@@ -2639,13 +2776,26 @@ impl App {
                     });
                 }
             }
-            // 概览里的「⬇ 安装」和版本页的「装到自管目录」都是"我要它跑这个版本"，
+            // 版本页的「装到自管目录」都是"我要它跑这个版本"，
             // 所以装完自动切过去（then_use = true）
             InstanceAct::InstallVersion(v) => self.install_version_for(idx, ctx, v, true),
             InstanceAct::SetVersion(v) => {
-                self.insts[idx].inst.cfg.version = v.clone();
+                self.insts[idx].inst.cfg.set_managed_version(v.clone());
                 self.persist_instances();
                 self.toast = Some((trf!("已改用自管版本 {}", v), false));
+            }
+            InstanceAct::SetMcpMode(mode) => {
+                // 全局实例面板不提供切换；即便收到陈旧/外部动作，也拒绝切离允许写入。
+                if self.insts[idx].inst.cfg.is_global() && mode != settings::McpMode::Write {
+                    return;
+                }
+                self.insts[idx].inst.cfg.mcp = Some(mode);
+                self.persist_instances();
+                let snapshot = self.settings.clone();
+                let egui_ctx = self.egui_ctx.clone();
+                let item = &mut self.insts[idx];
+                item.registration
+                    .auto_apply(&snapshot, &item.inst.cfg, false, &egui_ctx);
             }
             InstanceAct::EditField(field, value) => {
                 // 全局实例的定义性字段不许改（UI 上也没给入口，这里是兜底）：
@@ -2702,13 +2852,70 @@ impl App {
                         }
                     }
                 }
+                // 0.5.1：Profile / DSH_HOME 变更校验（合法、同 HOME 唯一、不同实例不共享 HOME）；
+                // 已注册 MCP 的实例必须先解除注册再改身份字段，避免留下无归属条目。
+                if matches!(field, "profile" | "home") {
+                    let current = self.insts[idx].inst.cfg.clone();
+                    let mut candidate = current.clone();
+                    if field == "profile" {
+                        if value.trim().is_empty() {
+                            self.toast = Some((tr!("Profile 不能为空").into(), true));
+                            return;
+                        }
+                        candidate.profile = value.trim().to_string();
+                    } else {
+                        candidate.home = value.trim().to_string();
+                        if candidate.home.is_empty() && !candidate.is_global() {
+                            candidate.own_home = true;
+                        }
+                    }
+                    if field == "home" {
+                        if let Err(e) = self
+                            .settings
+                            .validate_home_for_instance(&candidate.resolved_home(), Some(&candidate.id))
+                        {
+                            self.toast = Some((e, true));
+                            return;
+                        }
+                    }
+                    if let Err(e) = self.settings.validate_profile_for_home(
+                        &candidate.resolved_home(),
+                        &candidate.profile_or_default(),
+                        Some(&candidate.id),
+                    ) {
+                        self.toast = Some((e, true));
+                        return;
+                    }
+                    let identity_changed = registration::binding_changed(&current, &candidate);
+                    if identity_changed && crate::integration::has_registration_records(&current.id) {
+                        self.toast = Some((
+                            tr!("该实例已注册 MCP：请先解除注册，再修改 Profile 或 DSH_HOME").into(),
+                            true,
+                        ));
+                        return;
+                    }
+                }
                 let cfg = &mut self.insts[idx].inst.cfg;
                 match field {
                     "name" => cfg.name = value.trim().to_string(),
                     "port" => cfg.port = value.trim().parse::<u16>().unwrap_or(cfg.port),
                     "profile" => cfg.profile = value.trim().to_string(),
-                    "version" => cfg.version = value.trim().to_string(),
-                    "home" => cfg.home = value.trim().to_string(),
+                    "version" => {
+                        let v = value.trim();
+                        if v.is_empty() || v.eq_ignore_ascii_case("global") {
+                            cfg.set_install_global();
+                        } else if v.eq_ignore_ascii_case("none") {
+                            cfg.set_install_none();
+                        } else {
+                            cfg.set_managed_version(v);
+                        }
+                    }
+                    "home" => {
+                        cfg.home = value.trim().to_string();
+                        if cfg.home.is_empty() && !cfg.is_global() {
+                            cfg.own_home = true;
+                        }
+                    }
                     "own_home" => cfg.own_home = value == "1",
                     _ => {}
                 }
@@ -2861,7 +3068,7 @@ impl App {
         let cur = self
             .insts
             .get(idx)
-            .map(|i| version_text(i.inst.configured_version(), global_ver.as_deref()))
+            .map(|i| version_text_for(&i.inst.cfg, global_ver.as_deref()))
             .unwrap_or_default();
         let is_ok = if picked_global {
             global_ver.is_some()
@@ -3598,6 +3805,8 @@ enum InstanceAct {
     SetVersion(String),
     /// 改配置里的某一项：(字段名, 新值)
     EditField(&'static str, String),
+    /// 切换实例的 MCP 模式并自动注册/解除
+    SetMcpMode(settings::McpMode),
 }
 
 /// 可输入的 profile 下拉框：**预设选项 + 自定义**。
@@ -3650,6 +3859,17 @@ fn profile_combo(
     (changed, text)
 }
 
+/// 概览状态卡是否应显示「未安装 DSH」并禁用启动按钮：
+/// 未运行、未在启动/安装中，且该实例的 DSH 尚未安装。
+fn dsh_missing_for_overview(running: bool, starting: bool, installing: bool, installed: bool) -> bool {
+    !running && !starting && !installing && !installed
+}
+
+/// 未安装 DSH 的统一提示（概览状态卡、禁用按钮悬停、启动入口 toast 共用）。
+fn dsh_missing_message() -> &'static str {
+    tr!("当前实例未安装 DSH，请先到「版本」安装。")
+}
+
 /// 实例状态对应的小圆点颜色（侧栏用）。
 fn phase_dot(phase: &instances::Phase) -> Option<egui::Color32> {
     Some(match phase {
@@ -3676,6 +3896,15 @@ fn version_text(cfg_version: &str, global: Option<&str>) -> String {
     match global.map(str::trim).filter(|g| !g.is_empty()) {
         Some(g) => trf!("{}（全局）", g),
         None => tr!("全局安装").to_string(),
+    }
+}
+
+/// 三态感知的版本文案：未安装明确显示「未安装」；全局/managed 沿用具体版本展示。
+fn version_text_for(cfg: &settings::InstanceConfig, global: Option<&str>) -> String {
+    match cfg.install_state() {
+        settings::DshInstallState::None => tr!("未安装").to_string(),
+        settings::DshInstallState::Managed { version } => version_text(version.as_str(), global),
+        settings::DshInstallState::Global => version_text("", global),
     }
 }
 
@@ -3794,6 +4023,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn overview_missing_dsh_hint_only_when_stopped_and_not_installing() {
+        assert!(dsh_missing_for_overview(false, false, false, false));
+        assert!(
+            !dsh_missing_for_overview(true, false, false, false),
+            "运行中保留打开 Web UI"
+        );
+        assert!(
+            !dsh_missing_for_overview(false, true, false, false),
+            "启动中维持现状"
+        );
+        assert!(
+            !dsh_missing_for_overview(false, false, true, false),
+            "安装中维持现状"
+        );
+        assert!(
+            !dsh_missing_for_overview(false, false, false, true),
+            "已安装可启动"
+        );
+        let _guard = i18n::TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = if i18n::is_en() { Lang::En } else { Lang::Zh };
+        i18n::set(Lang::Zh);
+        assert_eq!(dsh_missing_message(), "当前实例未安装 DSH，请先到「版本」安装。");
+        i18n::set(previous);
+    }
+
+    #[test]
     fn global_version_actions_follow_install_state() {
         let _guard = i18n::TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let previous = if i18n::is_en() { Lang::En } else { Lang::Zh };
@@ -3814,6 +4069,9 @@ mod tests {
     /// 用户要的是"我跑的是哪一版"，而不是"这份从哪儿来"。
     #[test]
     fn version_text_always_shows_a_concrete_version() {
+        let _guard = i18n::TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = if i18n::is_en() { Lang::En } else { Lang::Zh };
+        i18n::set(Lang::Zh);
         // 钉了版本：原样显示，与全局那份无关
         assert_eq!(version_text("0.1.7-rc.1", Some("0.1.7-rc.2")), "0.1.7-rc.1");
         assert_eq!(version_text("0.1.7-rc.1", None), "0.1.7-rc.1");
@@ -3837,6 +4095,23 @@ mod tests {
 
         // 前后空白不该漏进显示
         assert_eq!(version_text("  0.1.6  ", Some("0.1.7")), "0.1.6");
+
+        // 显式「不安装」不能被空字符串的旧语义显示成全局安装。
+        let mut none = settings::InstanceConfig { id: "inst2".into(), ..Default::default() };
+        none.set_install_none();
+        let none_label = version_text_for(&none, Some("0.1.7-rc.2"));
+        assert!(!none_label.is_empty());
+        assert!(!none_label.contains("0.1.7-rc.2"), "未安装不能显示全局版本: {none_label}");
+        assert_ne!(none_label, version_text("", Some("0.1.7-rc.2")));
+        assert_ne!(none_label, version_text("", None));
+        // 旧空版本/显式全局仍显示全局版本；managed 显示自己的版本。
+        let mut global = settings::InstanceConfig { id: "inst3".into(), ..Default::default() };
+        global.set_install_global();
+        assert_eq!(version_text_for(&global, Some("0.1.7-rc.2")), version_text("", Some("0.1.7-rc.2")));
+        let mut managed = settings::InstanceConfig { id: "inst4".into(), ..Default::default() };
+        managed.set_managed_version("0.3.0-rc.4");
+        assert_eq!(version_text_for(&managed, Some("0.1.7-rc.2")), "0.3.0-rc.4");
+        i18n::set(previous);
     }
 
     fn test_list(items: &[&str]) -> VersionList {

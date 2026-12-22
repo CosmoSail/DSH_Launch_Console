@@ -1,8 +1,12 @@
-//! M5.1：实例级 MCP 注册 / 撤销后端（默认关闭、用户显式触发、默认只读）。
+//! M5.1：实例级 MCP 注册 / 撤销后端（子实例默认关闭、用户显式触发、默认只读；
+//! 全局实例的 MCP 固定为允许写入并自动注册）。
 //!
-//! 已验证范围（其余一律只提示、不写）：
-//! Windows + DSH `0.3.0-rc.2` + Profile `web` + 独立自管 home 的非全局实例。
-//! 共享或自定义 home、全局实例、其他 Profile / DSH 版本、其他平台、
+//! 支持范围（其余一律只提示、不写）：
+//! Windows + Profile `web` + 独立自管 home 的非全局实例。
+//! 目标 DSH 版本不绑定固定版本：运行时读取目标实例实际解析到的 DSH package.json 版本，
+//! 探测目标 CLI 的 `plugin` / `--dump-config` 能力（Node engines 不匹配只记警告，不硬阻断）；
+//! 版本无效/缺失或实际 CLI 能力不满足时只提示、不写。
+//! 共享或自定义 home、全局实例、其他 Profile、其他平台、
 //! 旧条目 / 手改 / 重复 / 归属不明一律返回提示，不覆盖、不创建重复项。
 //!
 //! 存储（随实例，不随安装目录或 DSH 版本共用）：
@@ -29,12 +33,10 @@ use serde_json::Value;
 use crate::config;
 use crate::dsh;
 use crate::procs;
-use crate::settings::{InstanceConfig, Settings};
+use crate::settings::{InstanceConfig, McpMode, Settings};
 use crate::{tr, trf};
 
-/// 唯一已验证的 DSH 版本（rc.2）。其他版本只提示、不写。
-pub const VERIFIED_DSH_VERSION: &str = "0.3.0-rc.2";
-/// 唯一已验证的 Profile。
+/// 唯一支持的 Profile。
 pub const VERIFIED_PROFILE: &str = "web";
 /// 注册记录格式版本。
 pub const RECORD_FORMAT_VERSION: u32 = 1;
@@ -71,6 +73,8 @@ const MAX_TAIL_TOTAL_CHARS: usize = 2000;
 const MAX_CAPTURE_BYTES: u64 = 256 * 1024;
 
 static OP_LOCK: Mutex<()> = Mutex::new(());
+/// 串行化同一进程内的 Profile 初始化（启动前的自愈、MCP 自动注册、创建路径可能并发）。
+static PROFILE_INIT_LOCK: Mutex<()> = Mutex::new(());
 static INTENT_LOCK: Mutex<()> = Mutex::new(());
 static EVENT_LOCK: Mutex<()> = Mutex::new(());
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -109,7 +113,14 @@ pub enum BlockReason {
     ProgramPathUnavailable,
     DshEntryUnavailable,
     UnsupportedDshVersion,
+    /// 目标 DSH CLI 缺少受管注册/维护依赖的命令能力（plugin / --profile / --dump-config）。
+    UnsupportedDshCli,
+    /// Node 可执行文件缺失或版本无法读取（engines.node 声明不匹配只记警告，不再使用此阻断）。
     NodeIncompatible,
+    /// 旧配置与其它实例共用 DSH_HOME（或共用同一 HOME 下的 Profile）：遗留共享环境。
+    LegacySharedEnvironment,
+    /// 显式自定义的 DSH_HOME 不存在或尚未被 DSH 初始化。
+    HomeNotInitialized,
     PnpmUnavailable,
     PnpmIncompatible,
     RecordUnreadable,
@@ -168,6 +179,20 @@ impl RegisterOptions {
         } else {
             AuthorizationMode::ReadOnly
         }
+    }
+}
+
+/// 正常注册入口对全局实例强制 Write（保留超时）；只有权限升级失败后的旧注册回滚
+/// 才允许恢复旧只读权限。子实例始终按调用方选项。
+fn effective_register_options(
+    instance: &InstanceConfig,
+    options: &RegisterOptions,
+    allow_legacy_restore: bool,
+) -> RegisterOptions {
+    if instance.is_global() && !allow_legacy_restore {
+        RegisterOptions::with_write().with_timeout(options.timeout)
+    } else {
+        options.clone()
     }
 }
 
@@ -449,9 +474,6 @@ impl Layout {
     fn instance_dir(&self, id: &str) -> PathBuf {
         self.app_data.join("instances").join(config::safe_slug(id))
     }
-    fn instance_home(&self, id: &str) -> PathBuf {
-        self.instance_dir(id).join("home")
-    }
     fn integration_dir(&self, id: &str) -> PathBuf {
         self.instance_dir(id).join(INTEGRATION_DIR)
     }
@@ -479,9 +501,6 @@ impl Layout {
     }
     fn bundle_dir(&self, id: &str, profile_key: &str) -> PathBuf {
         self.integration_dir(id).join(BUNDLES_DIR).join(profile_key)
-    }
-    fn profile_dir(&self, id: &str, profile: &str) -> PathBuf {
-        self.instance_home(id).join("profiles").join(profile)
     }
 }
 
@@ -553,6 +572,7 @@ pub fn new_host_run_token() -> String {
 pub fn note_host_started(
     instance_id: &str,
     profile: &str,
+    home: &Path,
     host_pid: u32,
     host_run: &str,
 ) -> Result<(), String> {
@@ -564,7 +584,7 @@ pub fn note_host_started(
         format_version: MAINTENANCE_FORMAT_VERSION,
         instance_id: instance_id.to_string(),
         profile: profile.to_string(),
-        home: layout.instance_home(instance_id).to_string_lossy().to_string(),
+        home: config::normalized_home_path(home).to_string_lossy().to_string(),
         host_pid,
         run_hash: host_run_hash(host_run),
         started_at: now_secs(),
@@ -736,6 +756,10 @@ pub enum MaintenanceState {
     NeedsRepair,
     /// 配置冲突：手改、异主、重复、权限变化、归属不明等，不自动写。
     Conflict,
+    /// 外部启动的 DSH 正在运行（没有启动器注入的 host-run 标识），配置改动等待宿主重启。
+    WaitingRestart,
+    /// 旧配置与其它实例共用 HOME/Profile：可运行，但禁止自动注册/维护/修复。
+    LegacyShared,
 }
 
 /// 连接证据级别，严格区分"握手/直连/过期回执/宿主实际调用"。
@@ -1682,7 +1706,7 @@ fn run_capture(
     timeout: Duration,
 ) -> CmdOutcome {
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let scratch = std::env::temp_dir().join(format!(
+    let scratch = config::data_dir().join(format!(
         "DSH-Launch-Console-mcp-op-{}-{}.log",
         std::process::id(),
         seq
@@ -1828,85 +1852,414 @@ fn check_shape(instance: &InstanceConfig) -> Result<(), BlockReason> {
     if !cfg!(windows) {
         return Err(BlockReason::UnsupportedPlatform);
     }
-    if instance.is_global() {
-        return Err(BlockReason::GlobalInstance);
-    }
-    if !instance.own_home || !instance.home.trim().is_empty() {
-        return Err(BlockReason::SharedOrCustomHome);
-    }
-    if instance.profile_or_default() != VERIFIED_PROFILE {
+    if Settings::validate_profile_name(&instance.profile_or_default()).is_err() {
         return Err(BlockReason::UnsupportedProfile);
     }
     Ok(())
 }
 
+/// 自定义 DSH_HOME 必须已存在且已由 DSH 初始化（含 profiles 目录）——
+/// 不在未准备的环境里写入半成品。默认/启动器为该实例分配的 home 允许由 DSH 首次初始化。
+fn check_home_ready(instance: &InstanceConfig) -> Result<(), BlockReason> {
+    if !instance.has_custom_home() {
+        return Ok(());
+    }
+    let home = instance.resolved_home();
+    if !home.is_dir() || !home.join("profiles").is_dir() {
+        return Err(BlockReason::HomeNotInitialized);
+    }
+    Ok(())
+}
+
+/// 本实例是否可以作为注册/维护目标：
+/// 平台、Profile 合法、不是遗留共享环境（与其它实例共用 HOME/Profile）、自定义 HOME 已就绪。
+fn check_target(settings: &Settings, instance: &InstanceConfig) -> Result<(), BlockReason> {
+    check_shape(instance)?;
+    if settings.shared_environment_with(instance).is_some() {
+        return Err(BlockReason::LegacySharedEnvironment);
+    }
+    check_home_ready(instance)?;
+    Ok(())
+}
+
+fn profile_dir_for(home: &Path, profile: &str) -> PathBuf {
+    home.join("profiles").join(profile)
+}
+
 fn shape_block_message(reason: BlockReason) -> String {
     match reason {
-        BlockReason::UnsupportedPlatform => tr!(
-            "当前平台尚未验证；仅支持 Windows + DSH 0.3.0-rc.2 + web Profile + 独立自管 home 的实例"
+        BlockReason::UnsupportedPlatform => tr!("当前平台不受支持；仅支持 Windows").to_string(),
+        BlockReason::UnsupportedProfile => tr!("Profile 名不合法；请使用字母、数字、连字符、下划线和 ASCII 点号 .（点号不能在开头或结尾）")
+            .to_string(),
+        BlockReason::LegacySharedEnvironment => tr!(
+            "与其它实例共用 HOME 或 Profile，请改为独立环境后再注册。"
         )
         .to_string(),
-        BlockReason::GlobalInstance => tr!("全局实例使用共享的默认 DSH_HOME，不接管、不写入").to_string(),
-        BlockReason::SharedOrCustomHome => tr!(
-            "共享或自定义 DSH_HOME 的实例尚未验证，不写入；请改用独立自管 home 的实例"
+        BlockReason::HomeNotInitialized => tr!(
+            "自定义 DSH_HOME 不存在或尚未由 DSH 初始化（缺少 profiles 目录）；请先在该目录启动一次 DSH，或改用默认路径"
         )
         .to_string(),
-        BlockReason::UnsupportedProfile => tr!("仅验证了 web Profile；其它 Profile 不写入").to_string(),
-        _ => tr!("当前环境不满足已验证的注册条件").to_string(),
+        _ => tr!("当前环境不满足注册条件").to_string(),
     }
 }
 
-fn check_local_prereqs(instance: &InstanceConfig) -> Result<String, (BlockReason, String)> {
-    if let Err(reason) = check_shape(instance) {
+/// Profile 初始化结果（供启动、创建、注册与测试共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileEnsure {
+    /// Profile 已存在（`profiles/<profile>/package.json` 存在）。
+    Ready,
+    /// 自带模板 Profile（web 等），由 DSH 首次启动时自行初始化，这里不写入。
+    Shipped,
+    /// 本次通过官方 DSH CLI 从 web 模板创建。
+    Initialized,
+    /// 创建阶段暂时无法初始化（尚无可用 DSH 或自定义 HOME 未初始化），留待安装/启动/注册前重试。
+    Deferred,
+}
+
+const PROFILE_INIT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// DSH 自带模板 Profile 名称（rc.4 的 PROFILE_TEMPLATES；其它版本的 shipped 名称由 CLI 报错兜底识别）。
+fn is_shipped_profile_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "acp" | "web" | "headless" | "sdk" | "sdk-preset" | "sdk-minimal" | "cua-mcp"
+    )
+}
+
+/// 使用指定 DSH 入口确保 `home/profiles/<profile>` 可用。
+///
+/// - 只有在 Profile **完全不存在**（`profiles/<profile>` 目录不存在）时，才运行
+///   `dsh <profile> --from-default-profile web --dump-config` 由官方机制创建；
+/// - 已有 `package.json` 直接视为就绪；目录存在但缺清单一律不覆盖并返回原因；
+/// - 失败时清理本次新建的目录并返回可操作原因；不写半成品；
+/// - `allow_create_home=false`（自定义 DSH_HOME）要求 HOME 已存在且含 `profiles` 目录。
+pub fn ensure_profile_with_entry(
+    entry: &dsh::DshEntry,
+    home: &Path,
+    profile: &str,
+    allow_create_home: bool,
+) -> Result<ProfileEnsure, String> {
+    let _guard = PROFILE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let profile = profile.trim();
+    if Settings::validate_profile_name(profile).is_err() {
+        return Err(tr!("Profile 名不合法；请使用字母、数字、连字符、下划线和 ASCII 点号 .（点号不能在开头或结尾）").to_string());
+    }
+    if is_shipped_profile_name(profile) {
+        return Ok(ProfileEnsure::Shipped);
+    }
+    let dir = profile_dir_for(home, profile);
+    if dir.join("package.json").is_file() {
+        return Ok(ProfileEnsure::Ready);
+    }
+    if dir.exists() {
+        return Err(trf!(
+            "Profile 目录已存在但缺少 package.json（{}）；不会覆盖，请手动检查或删除该目录后重试",
+            dir.display()
+        ));
+    }
+    if !home.exists() {
+        if !allow_create_home {
+            return Err(tr!(
+                "自定义 DSH_HOME 不存在或尚未由 DSH 初始化（缺少 profiles 目录）；请先在该目录启动一次 DSH，或改用默认路径"
+            )
+            .to_string());
+        }
+        std::fs::create_dir_all(home)
+            .map_err(|e| trf!("创建 DSH_HOME 目录失败：{}", sanitize_io(&e)))?;
+    } else if !home.is_dir() {
+        return Err(trf!("DSH_HOME 不是目录：{}", home.display()));
+    }
+    if !allow_create_home && !home.join("profiles").is_dir() {
+        return Err(tr!(
+            "自定义 DSH_HOME 不存在或尚未由 DSH 初始化（缺少 profiles 目录）；请先在该目录启动一次 DSH，或改用默认路径"
+        )
+        .to_string());
+    }
+
+    let args = vec![
+        entry.entry.to_string_lossy().to_string(),
+        profile.to_string(),
+        "--from-default-profile".to_string(),
+        "web".to_string(),
+        "--dump-config".to_string(),
+    ];
+    let envs = vec![("DSH_HOME".to_string(), home.to_string_lossy().to_string())];
+    crate::config::log(&format!(
+        "initializing DSH profile '{}' in {} via {}",
+        profile,
+        home.display(),
+        entry.entry.display()
+    ));
+    let out = run_capture(&entry.node, &args, &envs, Some(home), PROFILE_INIT_TIMEOUT);
+    let manifest = dir.join("package.json");
+    if out.spawn_error.is_none()
+        && !out.timed_out
+        && out.status == Some(0)
+        && manifest.is_file()
+    {
+        crate::config::log(&format!(
+            "initialized DSH profile '{}' in {}",
+            profile,
+            home.display()
+        ));
+        return Ok(ProfileEnsure::Initialized);
+    }
+    let output = sanitize_text(&out.output);
+    // 老版本/未知版本自带模板：DSH 会拒绝把它当自定义 Profile 创建，首次启动时由 DSH 自行初始化。
+    if output.contains("names shipped profile")
+        || output.contains("cannot be a custom profile target")
+    {
+        crate::config::log(&format!(
+            "DSH profile '{}' is a shipped template; skipping init (DSH creates it on boot)",
+            profile
+        ));
+        return Ok(ProfileEnsure::Shipped);
+    }
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::config::log(&format!(
+            "profile init failed; removed newly created profile dir {}",
+            dir.display()
+        ));
+    }
+    let detail = if let Some(err) = out.spawn_error {
+        trf!("无法启动 DSH 初始化 Profile：{}", sanitize_text(&err))
+    } else if out.timed_out {
+        tr!("初始化 Profile 超时；未写入半成品").to_string()
+    } else if out.status != Some(0) {
+        let tail = output
+            .lines()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        trf!(
+            "初始化 Profile 失败（退出码 {}）：{}",
+            exit_text(out.status),
+            tail
+        )
+    } else {
+        tr!("DSH 初始化命令成功但未找到 Profile 清单").to_string()
+    };
+    crate::config::log(&format!(
+        "profile init failed for '{}' in {}: {}",
+        profile,
+        home.display(),
+        detail
+    ));
+    Err(detail)
+}
+
+/// 严格确保实例的 Profile 可用（启动、MCP 注册/维护前）：必须已解析到可用 DSH 入口。
+pub fn ensure_profile_ready(
+    entry: &dsh::DshEntry,
+    instance: &InstanceConfig,
+) -> Result<ProfileEnsure, String> {
+    let home = instance.resolved_home();
+    let profile = instance.profile_or_default();
+    ensure_profile_with_entry(entry, &home, &profile, !instance.has_custom_home())
+}
+
+/// 严格初始化实例 Profile（入口按「自管已装版本优先，其次全局安装」解析）。
+/// 没有可用 DSH 入口时返回明确错误。
+pub fn ensure_instance_profile(instance: &InstanceConfig) -> Result<ProfileEnsure, String> {
+    let profile = instance.profile_or_default();
+    if is_shipped_profile_name(&profile) {
+        return Ok(ProfileEnsure::Shipped);
+    }
+    let entry = dsh::resolve_profile_init_entry(instance)
+        .ok_or_else(|| tr!("未找到可用的 DSH，无法初始化 Profile；请先安装 DSH。").to_string())?;
+    ensure_profile_ready(&entry, instance)
+}
+
+/// 新建实例时尽力初始化 Profile：
+/// - 自带模板 Profile / 尚无可用 DSH / 自定义 HOME 不存在或未初始化 → 延后（返回 `Deferred`）；
+/// - 有可用入口且可以初始化时执行官方初始化；真实失败返回带上下文的错误（调用方中止创建）。
+pub fn ensure_profile_on_create(instance: &InstanceConfig) -> Result<ProfileEnsure, String> {
+    let profile = instance.profile_or_default();
+    if is_shipped_profile_name(&profile) {
+        return Ok(ProfileEnsure::Shipped);
+    }
+    let home = instance.resolved_home();
+    if instance.has_custom_home() && (!home.is_dir() || !home.join("profiles").is_dir()) {
+        crate::config::log(&format!(
+            "profile init deferred for {}: custom DSH_HOME is missing or not initialized",
+            instance.id
+        ));
+        return Ok(ProfileEnsure::Deferred);
+    }
+    let Some(entry) = dsh::resolve_profile_init_entry(instance) else {
+        crate::config::log(&format!(
+            "profile init deferred for {}: no usable DSH entry yet",
+            instance.id
+        ));
+        return Ok(ProfileEnsure::Deferred);
+    };
+    ensure_profile_with_entry(&entry, &home, &profile, !instance.has_custom_home())
+        .map_err(|e| trf!("初始化实例 Profile 失败：{}", e))
+}
+
+/// 目标 DSH 版本号是否是合法的语义化版本（不绑定具体版本；Node/CLI 能力在运行时另行探测）。
+/// 只做语法校验：`major.minor.patch` 可带 `-prerelease` / `+build`，不接受空白或其它杂项。
+fn valid_dsh_version(version: &str) -> bool {
+    let s = version.trim().trim_start_matches(['v', 'V']);
+    if s.is_empty() || s.chars().any(|c| c.is_whitespace()) {
+        return false;
+    }
+    let core_end = s.find(['-', '+']).unwrap_or(s.len());
+    let core = &s[..core_end];
+    let parts: Vec<&str> = core.split('.').collect();
+    if parts.len() != 3
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    let rest = &s[core_end..];
+    if let Some(r) = rest.strip_prefix('-') {
+        let (pre, build) = match r.split_once('+') {
+            Some((pre, build)) => (pre, Some(build)),
+            None => (r, None),
+        };
+        return valid_semver_ident(pre) && build.map_or(true, valid_semver_ident);
+    }
+    if let Some(build) = rest.strip_prefix('+') {
+        return valid_semver_ident(build);
+    }
+    rest.is_empty()
+}
+
+fn valid_semver_ident(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .split('.')
+            .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
+
+fn invalid_dsh_version_message(version: &str) -> String {
+    let shown = if version.trim().is_empty() {
+        tr!("未知").to_string()
+    } else {
+        sanitize_text(version.trim())
+    };
+    trf!("目标 DSH 版本无效或缺失（{}）；只提示、不写入", shown)
+}
+
+fn check_local_prereqs(settings: &Settings, instance: &InstanceConfig) -> Result<String, (BlockReason, String)> {
+    if let Err(reason) = check_target(settings, instance) {
         return Err((reason, shape_block_message(reason)));
     }
-    let entry = dsh::resolve_entry_for(&instance.id, Some(&instance.version))
+    let entry = dsh::resolve_entry_for_instance(instance)
         .map_err(|e| (BlockReason::DshEntryUnavailable, sanitize_text(&e)))?;
-    let (version, _engines) = dsh_package_metadata(&entry.entry)
+    check_entry_version(&entry.entry)
+}
+
+/// 已解析到目标入口后的轻量版本检查（读 package.json，不启动子进程）：
+/// 只要求版本存在且可解析，不绑定具体版本；实际 CLI 能力在 [`resolve_toolchain`] 里探测
+/// （Node engines 不匹配只记警告，不阻断）。
+fn check_entry_version(entry: &Path) -> Result<String, (BlockReason, String)> {
+    let (version, _engines) = dsh_package_metadata(entry)
         .map_err(|e| (BlockReason::DshEntryUnavailable, sanitize_text(&e)))?;
-    if version != VERIFIED_DSH_VERSION {
-        let shown = if version.trim().is_empty() { tr!("未知").to_string() } else { version.clone() };
+    if !valid_dsh_version(&version) {
         return Err((
             BlockReason::UnsupportedDshVersion,
-            trf!(
-                "目标 DSH 版本 {} 尚未验证（仅验证 {}）；只提示、不写入",
-                shown,
-                VERIFIED_DSH_VERSION
-            ),
+            invalid_dsh_version_message(&version),
         ));
     }
     Ok(version)
+}
+
+/// 运行时探测目标 DSH CLI 是否具备受管注册依赖的能力：只读 `--help`（临时空 DSH_HOME），
+/// 要求帮助文本声明 `plugin`、`--profile` 与 `--dump-config`。不绑定任何 DSH 版本号。
+fn probe_registration_cli(entry: &dsh::DshEntry) -> Result<(), String> {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let scratch = config::data_dir().join(format!(
+        "DSH-Launch-Console-cli-probe-{}-{}",
+        std::process::id(),
+        seq
+    ));
+    let _ = fs::create_dir_all(&scratch);
+    let args = vec![
+        entry.entry.to_string_lossy().to_string(),
+        "--help".to_string(),
+    ];
+    let envs = vec![(
+        "DSH_HOME".to_string(),
+        scratch.to_string_lossy().to_string(),
+    )];
+    let out = run_capture(&entry.node, &args, &envs, Some(&scratch), PROBE_TIMEOUT);
+    let _ = fs::remove_dir_all(&scratch);
+    if let Some(err) = out.spawn_error {
+        return Err(trf!("无法启动目标 DSH 命令行：{}", sanitize_text(&err)));
+    }
+    if out.timed_out {
+        return Err(tr!("目标 DSH 命令行 --help 探测超时").to_string());
+    }
+    if out.status != Some(0) {
+        return Err(trf!(
+            "目标 DSH 命令行 --help 退出码异常（{}）",
+            exit_text(out.status)
+        ));
+    }
+    if !cli_help_supports_registration(&out.output) {
+        return Err(tr!(
+            "目标 DSH 命令行帮助中缺少 plugin / --profile / --dump-config"
+        )
+        .to_string());
+    }
+    Ok(())
+}
+
+/// 帮助文本是否声明了受管注册/维护依赖的命令能力（只比较能力关键字，不比较 DSH 版本号）。
+fn cli_help_supports_registration(help: &str) -> bool {
+    help.contains("plugin") && help.contains("--profile") && help.contains("--dump-config")
+}
+
+/// Node engines 不匹配/缺失只产生警告文本（用于日志），不再作为注册/维护的硬阻断条件。
+fn node_engines_warning(
+    node: SemVer,
+    dsh_version: &str,
+    engines: Option<&str>,
+) -> Option<String> {
+    match engines {
+        Some(range) if !satisfies_range(node, range) => Some(format!(
+            "Node {} does not satisfy DSH {} engines.node {}; continuing with actual CLI preflight",
+            format_semver(node),
+            dsh_version,
+            range
+        )),
+        None => Some(format!(
+            "DSH {} does not declare engines.node; continuing with actual CLI preflight",
+            dsh_version
+        )),
+        _ => None,
+    }
 }
 
 fn resolve_toolchain(instance: &InstanceConfig) -> Result<Toolchain, (BlockReason, String)> {
     if let Err(reason) = check_shape(instance) {
         return Err((reason, shape_block_message(reason)));
     }
-    let entry = dsh::resolve_entry_for(&instance.id, Some(&instance.version))
+    let entry = dsh::resolve_entry_for_instance(instance)
         .map_err(|e| (BlockReason::DshEntryUnavailable, sanitize_text(&e)))?;
     let (dsh_version, engines_node) = dsh_package_metadata(&entry.entry)
         .map_err(|e| (BlockReason::DshEntryUnavailable, sanitize_text(&e)))?;
-    if dsh_version != VERIFIED_DSH_VERSION {
-        let shown = if dsh_version.trim().is_empty() { tr!("未知").to_string() } else { dsh_version.clone() };
+    if !valid_dsh_version(&dsh_version) {
         return Err((
             BlockReason::UnsupportedDshVersion,
-            trf!(
-                "目标 DSH 版本 {} 尚未验证（仅验证 {}）；只提示、不写入",
-                shown,
-                VERIFIED_DSH_VERSION
-            ),
+            invalid_dsh_version_message(&dsh_version),
         ));
     }
-    let engines = engines_node.ok_or_else(|| {
-        (
-            BlockReason::NodeIncompatible,
-            tr!("无法确认目标 DSH 对 Node 的版本要求；只提示、不写入").to_string(),
-        )
-    })?;
     if entry.node.as_os_str().is_empty() {
         return Err((
             BlockReason::NodeIncompatible,
-            tr!("未找到 Node.js；请先安装兼容版本的 Node").to_string(),
+            tr!("未找到 Node.js；请先安装 Node.js").to_string(),
         ));
     }
     let node_semver = probe_semver(&entry.node, &["--version"]).map_err(|e| {
@@ -1915,17 +2268,20 @@ fn resolve_toolchain(instance: &InstanceConfig) -> Result<Toolchain, (BlockReaso
             trf!("无法读取 Node 版本：{}", sanitize_text(&e)),
         )
     })?;
-    if !satisfies_range(node_semver, &engines) {
-        return Err((
-            BlockReason::NodeIncompatible,
-            trf!(
-                "当前 Node 版本 {} 不满足 DSH {} 的 engines.node 要求 {}；请换用兼容的 Node 后重试",
-                format_semver(node_semver),
-                VERIFIED_DSH_VERSION,
-                sanitize_text(&engines)
-            ),
-        ));
+    // Node engines 只记录警告，不再硬阻断：以实际启动该 DSH 的 Node 走官方 CLI 预检与事务流程，
+    // 真实失败才阻断（实测 Node 24.16 可运行声明 ^24.22.3 的 DSH 0.3.0-rc.4）。
+    if let Some(warning) = node_engines_warning(node_semver, &dsh_version, engines_node.as_deref()) {
+        crate::config::log(&format!("mcp preflight warning: {}", sanitize_text(&warning)));
     }
+    probe_registration_cli(&entry).map_err(|detail| {
+        (
+            BlockReason::UnsupportedDshCli,
+            trf!(
+                "目标 DSH 命令行能力不满足 MCP 注册要求（{}）；只提示、不写入",
+                detail
+            ),
+        )
+    })?;
     let pnpm_path = dsh::which("pnpm").ok_or_else(|| {
         (
             BlockReason::PnpmUnavailable,
@@ -2147,6 +2503,342 @@ fn read_profile_manifest(profile_dir: &Path) -> Result<ProfileManifestInfo, Stri
     Ok(info)
 }
 
+// ------------------------------------------------------------------ 事务保护：快照 / 演练 / 回滚
+
+/// 启动器写 Profile 之前备份的受管文件快照（只含官方 plugin 命令可能改动的配置/锁文件）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProfileSnapshot {
+    package_json: Option<Vec<u8>>,
+    cordis_patch: Option<Vec<u8>>,
+    cordis_yml: Option<Vec<u8>>,
+    pnpm_lock: Option<Vec<u8>>,
+    pnpm_workspace: Option<Vec<u8>>,
+}
+
+const PROFILE_SNAPSHOT_FILES: [&str; 5] = [
+    "package.json",
+    "cordis.patch.yml",
+    "cordis.yml",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+];
+
+fn read_profile_snapshot(profile_dir: &Path) -> ProfileSnapshot {
+    let read = |name: &str| fs::read(profile_dir.join(name)).ok();
+    ProfileSnapshot {
+        package_json: read(PROFILE_SNAPSHOT_FILES[0]),
+        cordis_patch: read(PROFILE_SNAPSHOT_FILES[1]),
+        cordis_yml: read(PROFILE_SNAPSHOT_FILES[2]),
+        pnpm_lock: read(PROFILE_SNAPSHOT_FILES[3]),
+        pnpm_workspace: read(PROFILE_SNAPSHOT_FILES[4]),
+    }
+}
+
+fn snapshot_files(snapshot: &ProfileSnapshot) -> [&Option<Vec<u8>>; 5] {
+    [
+        &snapshot.package_json,
+        &snapshot.cordis_patch,
+        &snapshot.cordis_yml,
+        &snapshot.pnpm_lock,
+        &snapshot.pnpm_workspace,
+    ]
+}
+
+/// 回滚本次写入：恢复启动器写前的配置/锁文件，移除本次安装的受管 Bundle 链接。
+fn restore_profile_snapshot(profile_dir: &Path, snapshot: &ProfileSnapshot) -> Result<(), String> {
+    for (name, original) in PROFILE_SNAPSHOT_FILES.iter().zip(snapshot_files(snapshot)) {
+        let path = profile_dir.join(name);
+        match original {
+            Some(bytes) => atomic_write(&path, bytes)?,
+            None => match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(trf!("删除 {} 失败：{}", name, sanitize_io(&e))),
+            },
+        }
+    }
+    Ok(())
+}
+
+/// 删除 node_modules 下的受管包链接（不跟随链接目标）。
+fn remove_package_link(profile_dir: &Path, package_name: &str) {
+    let link = profile_dir.join("node_modules").join(package_name);
+    let Ok(meta) = fs::symlink_metadata(&link) else { return };
+    if meta.file_type().is_dir() {
+        if fs::remove_dir(&link).is_err() {
+            let _ = fs::remove_dir_all(&link);
+        }
+    } else {
+        let _ = fs::remove_file(&link);
+    }
+}
+
+/// 原子写失败/校验失败时，只回滚启动器自己的修改：
+/// 优先用官方 plugin remove 撤回，再用写入前的快照恢复配置文件并清理受管包链接。
+fn rollback_registration_write(
+    tc: &Toolchain,
+    home: &Path,
+    profile: &str,
+    profile_dir: &Path,
+    bundle_dir: &Path,
+    package_name: &str,
+    snapshot: &ProfileSnapshot,
+    timeout: Duration,
+) -> bool {
+    let _ = run_plugin_remove(tc, home, profile, package_name, timeout);
+    let restored = restore_profile_snapshot(profile_dir, snapshot).is_ok();
+    remove_package_link(profile_dir, package_name);
+    let manifest = read_profile_manifest(profile_dir).unwrap_or_default();
+    let clean = restored
+        && !manifest.dependencies.contains_key(package_name)
+        && !manifest.bundles.iter().any(|b| b == package_name);
+    if clean {
+        let _ = fs::remove_dir_all(bundle_dir);
+    }
+    clean
+}
+
+/// 在 Windows/Unix 上建立目录链接（Windows 用目录联接，避免需要符号链接权限）。
+fn make_dir_link(link: &Path, target: &Path) -> Result<(), String> {
+    if let Some(parent) = link.parent() {
+        fs::create_dir_all(parent).map_err(|e| sanitize_io(&e))?;
+    }
+    #[cfg(windows)]
+    {
+        let status = crate::procs::hidden_command(Path::new("cmd"))
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| sanitize_io(&e))?;
+        if !status.success() {
+            return Err(tr!("创建目录联接失败").to_string());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        std::os::unix::fs::symlink(target, link).map_err(|e| sanitize_io(&e))?;
+    }
+    Ok(())
+}
+
+/// 清理临时演练目录（先移除目录链接，避免递归删除跟随链接进入真实目录）。
+fn remove_rehearsal_dir(root: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = crate::procs::hidden_command(Path::new("cmd"))
+            .args(["/C", "rmdir", "/S", "/Q"])
+            .arg(root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
+/// 在临时副本里演练「把本启动器的 Bundle 加入目标 Profile」并用目标 DSH 的
+/// `--dump-config` 校验组合配置。**不改动真实 Profile 的 manifest / node_modules**：
+/// 只在临时 DSH_HOME 里复制清单与配置、并为真实 node_modules 下的各个包建立只读目录链接。
+fn rehearse_registration_profile(
+    tc: &Toolchain,
+    layout: &Layout,
+    instance: &InstanceConfig,
+    names: &Names,
+    bundle_dir: &Path,
+    expected_fields: &ManagedFields,
+    timeout: Duration,
+) -> Result<(), String> {
+    let home = instance.resolved_home();
+    let profile = instance.profile_or_default();
+    let real_profile_dir = profile_dir_for(&home, &profile);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_root = layout
+        .integration_dir(&instance.id)
+        .join(".rehearsal")
+        .join(format!("{}-{}", std::process::id(), seq));
+    let tmp_home = tmp_root.join("home");
+    let tmp_profile = profile_dir_for(&tmp_home, &profile);
+    let cleanup = |root: &Path| remove_rehearsal_dir(root);
+    let build = (|| -> Result<(), String> {
+        fs::create_dir_all(&tmp_profile).map_err(|e| sanitize_io(&e))?;
+        // 清单：真实 profile 存在时以其为蓝本；不存在（DSH 首次初始化）时用最小模板。
+        let mut manifest: Value = match fs::read_to_string(real_profile_dir.join("package.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        {
+            Some(v) if v.is_object() => v,
+            _ => serde_json::json!({
+                "name": format!("dsh-profile-{}", profile),
+                "private": true,
+                "dsh": { "profile": { "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"] } },
+                "dependencies": {}
+            }),
+        };
+        let bundle_spec = format!("link:{}", bundle_dir.to_string_lossy().replace('\\', "/"));
+        if let Some(obj) = manifest.as_object_mut() {
+            let deps = obj
+                .entry("dependencies".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            if let Some(deps) = deps.as_object_mut() {
+                deps.insert(names.package_name.clone(), Value::String(bundle_spec));
+            } else {
+                *deps = serde_json::json!({ names.package_name.clone(): bundle_spec });
+            }
+            let dsh = obj.entry("dsh".to_string()).or_insert_with(|| serde_json::json!({}));
+            let profile_obj = dsh
+                .as_object_mut()
+                .ok_or_else(|| tr!("Profile 清单格式不正确").to_string())?
+                .entry("profile".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            let bundles = profile_obj
+                .as_object_mut()
+                .ok_or_else(|| tr!("Profile 清单格式不正确").to_string())?
+                .entry("bundles".to_string())
+                .or_insert_with(|| serde_json::json!([]));
+            if let Some(list) = bundles.as_array_mut() {
+                if !list.iter().any(|v| v.as_str() == Some(names.package_name.as_str())) {
+                    list.push(Value::String(names.package_name.clone()));
+                }
+            }
+        }
+        let text = serde_json::to_string_pretty(&manifest)
+            .map_err(|e| trf!("生成演练 Profile 清单失败：{}", sanitize_text(&e.to_string())))?;
+        fs::write(tmp_profile.join("package.json"), text).map_err(|e| sanitize_io(&e))?;
+        // 复制与组合配置相关的配置文件（只读副本）。
+        for name in ["cordis.patch.yml", "cordis.yml", "pnpm-workspace.yaml", "pnpm-lock.yaml"] {
+            let src = real_profile_dir.join(name);
+            if src.is_file() {
+                let _ = fs::copy(&src, tmp_profile.join(name));
+            }
+        }
+        // 把真实 profile 的 node_modules 顶层条目以目录链接方式挂进临时目录（只读组合用）。
+        let real_nm = real_profile_dir.join("node_modules");
+        let tmp_nm = tmp_profile.join("node_modules");
+        fs::create_dir_all(&tmp_nm).map_err(|e| sanitize_io(&e))?;
+        if let Ok(rd) = fs::read_dir(&real_nm) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy().to_string();
+                if name_str == "@dsh-launch-console" {
+                    continue; // 由下面单独构造：其它受管包链接 + 本次演练 bundle
+                }
+                let src = entry.path();
+                let dst = tmp_nm.join(&name);
+                let meta = fs::symlink_metadata(&src).map_err(|e| sanitize_io(&e))?;
+                if meta.file_type().is_dir() {
+                    make_dir_link(&dst, &src)?;
+                } else {
+                    let _ = fs::copy(&src, &dst);
+                }
+            }
+        }
+        // 其它启动器受管包（如有）链接到原位置；本次 bundle 链接到已生成的 Bundle 源。
+        let real_scope = real_nm.join("@dsh-launch-console");
+        let tmp_scope = tmp_nm.join("@dsh-launch-console");
+        fs::create_dir_all(&tmp_scope).map_err(|e| sanitize_io(&e))?;
+        if let Ok(rd) = fs::read_dir(&real_scope) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy() == names.package_name.rsplit('/').next().unwrap_or("") {
+                    continue;
+                }
+                let _ = make_dir_link(&tmp_scope.join(&name), &entry.path());
+            }
+        }
+        let pkg_leaf = names.package_name.rsplit('/').next().unwrap_or(&names.package_name);
+        make_dir_link(&tmp_scope.join(pkg_leaf), bundle_dir)?;
+        // 运行目标 DSH 的 --dump-config（DSH_HOME 指向临时副本，真实 Profile 完全不动）。
+        let out = run_dump_config_with_timeout(tc, &tmp_home, &profile, timeout.min(DUMP_CONFIG_TIMEOUT));
+        if out.timed_out {
+            return Err(tr!("临时副本 --dump-config 演练超时；未写入真实 Profile").to_string());
+        }
+        if !out.ok() {
+            let tail = make_log_tail(&out.output).join(" | ");
+            return Err(if tail.is_empty() {
+                tr!("临时副本 --dump-config 演练失败；未写入真实 Profile").to_string()
+            } else {
+                trf!(
+                    "临时副本 --dump-config 演练失败（{}）；未写入真实 Profile",
+                    tail
+                )
+            });
+        }
+        match parse_composed_managed(&out.output, &names.row_id, &names.server_name) {
+            ComposedManagedOutcome::Ok(fields) if &fields == expected_fields => Ok(()),
+            ComposedManagedOutcome::Ok(_) => {
+                Err(tr!("临时副本演练的受管字段与生成内容不一致；未写入真实 Profile").to_string())
+            }
+            ComposedManagedOutcome::Disabled => {
+                Err(tr!("临时副本演练中受管条目被禁用；未写入真实 Profile").to_string())
+            }
+            ComposedManagedOutcome::Missing => {
+                Err(tr!("临时副本演练中未找到受管条目；未写入真实 Profile").to_string())
+            }
+            ComposedManagedOutcome::Conflict(message) => Err(message),
+        }
+    })();
+    cleanup(&tmp_root);
+    build
+}
+
+/// 只比较 profile 清单中「启动器受管部分之外」的内容是否与写入前一致。
+/// 用于证明官方 plugin add 只改了启动器自己的依赖条目与 bundle 选择。
+fn manifest_only_managed_changed(
+    before: Option<&[u8]>,
+    after: &[u8],
+    package_name: &str,
+) -> Result<(), String> {
+    let after_doc: Value = serde_json::from_slice(after)
+        .map_err(|_| tr!("Profile 配置不是合法 JSON；不覆盖").to_string())?;
+    let Some(before_bytes) = before else {
+        return Ok(()); // 首次初始化：没有可比较的旧清单
+    };
+    let Ok(before_doc) = serde_json::from_slice::<Value>(before_bytes) else {
+        return Ok(());
+    };
+    fn strip(mut doc: Value, package_name: &str) -> Value {
+        if let Some(obj) = doc.as_object_mut() {
+            if let Some(deps) = obj.get_mut("dependencies").and_then(|d| d.as_object_mut()) {
+                deps.remove(package_name);
+                if deps.is_empty() {
+                    obj.remove("dependencies");
+                }
+            }
+            if let Some(dsh) = obj.get_mut("dsh").and_then(|d| d.as_object_mut()) {
+                if let Some(profile) = dsh.get_mut("profile").and_then(|p| p.as_object_mut()) {
+                    if let Some(bundles) = profile.get_mut("bundles").and_then(|b| b.as_array_mut()) {
+                        bundles.retain(|v| v.as_str() != Some(package_name));
+                        if bundles.is_empty() {
+                            profile.remove("bundles");
+                        }
+                    }
+                    if profile.is_empty() {
+                        dsh.remove("profile");
+                    }
+                }
+                if dsh.is_empty() {
+                    obj.remove("dsh");
+                }
+            }
+        }
+        doc
+    }
+    if strip(before_doc, package_name) != strip(after_doc, package_name) {
+        return Err(tr!(
+            "Profile 配置中除启动器受管条目外还有其它变化；不覆盖，按失败回滚"
+        )
+        .to_string());
+    }
+    Ok(())
+}
+
 fn normalized_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
@@ -2198,12 +2890,12 @@ fn composed_counts(text: &str, server_name: &str, row_id: &str) -> (usize, usize
 
 fn composed_check(
     tc: &Toolchain,
-    layout: &Layout,
+    _layout: &Layout,
     instance: &InstanceConfig,
     names: &Names,
     expect_present: bool,
 ) -> Result<(), (RegistrationCode, String)> {
-    let home = layout.instance_home(&instance.id);
+    let home = instance.resolved_home();
     let profile = instance.profile_or_default();
     let out = run_dump_config(tc, &home, &profile);
     if !out.ok() {
@@ -2301,7 +2993,9 @@ impl ProfileRegistration {
             registration_id,
             instance_id: instance.id.clone(),
             profile: instance.profile_or_default(),
-            dsh_home: layout.instance_home(&instance.id).to_string_lossy().to_string(),
+            dsh_home: config::normalized_home_path(&instance.resolved_home())
+                .to_string_lossy()
+                .to_string(),
             package_name: names.package_name.clone(),
             row_id: names.row_id.clone(),
             server_name: names.server_name.clone(),
@@ -2363,7 +3057,9 @@ fn verify_record_files(
     if record.profile != profile {
         return Err(tr!("注册记录的 Profile 与当前不一致").to_string());
     }
-    if !path_equals(Path::new(&record.dsh_home), &layout.instance_home(&instance.id)) {
+    if config::normalized_home_key(Path::new(&record.dsh_home))
+        != config::normalized_home_key(&instance.resolved_home())
+    {
         return Err(tr!("注册记录绑定的 DSH_HOME 与当前实例不一致").to_string());
     }
     if record.package_name != names.package_name
@@ -2381,8 +3077,8 @@ fn verify_record_files(
     if record.transport != "stdio" {
         return Err(tr!("注册记录的传输类型不是 stdio").to_string());
     }
-    if record.dsh_version != VERIFIED_DSH_VERSION {
-        return Err(tr!("注册记录的 DSH 版本不是已验证版本").to_string());
+    if !valid_dsh_version(&record.dsh_version) {
+        return Err(tr!("注册记录的 DSH 版本无效").to_string());
     }
     if !Path::new(&record.program_path).is_absolute() {
         return Err(tr!("注册记录中的程序路径不是绝对路径").to_string());
@@ -2421,7 +3117,7 @@ fn check_installed(
     instance: &InstanceConfig,
     names: &Names,
 ) -> Result<(), String> {
-    let profile_dir = layout.profile_dir(&instance.id, &instance.profile_or_default());
+    let profile_dir = profile_dir_for(&instance.resolved_home(), &instance.profile_or_default());
     let bundle_dir = layout.bundle_dir(&instance.id, &names.profile_key);
     let manifest = read_profile_manifest(&profile_dir)?;
     if !manifest.exists {
@@ -2635,7 +3331,7 @@ fn intent_summary_from_result(result: &RegistrationResult) -> IntentResultSummar
 /// 任何不一致都视为失效：不登记、不复用；调用方负责删除失效意向。
 fn intent_binding_matches(
     intent: &RegistrationIntent,
-    layout: &Layout,
+    _layout: &Layout,
     instance: &InstanceConfig,
 ) -> Result<(), String> {
     if intent.format_version != INTENT_FORMAT_VERSION {
@@ -2647,6 +3343,10 @@ fn intent_binding_matches(
     if intent.instance_id != instance.id {
         return Err(tr!("注册意向属于其它实例，拒绝复用").to_string());
     }
+    if instance.is_uninstalled() {
+        // 「不安装」不是旧语义的“空版本=用全局”；不得复用历史上绑定全局安装的意向。
+        return Err(tr!("实例 DSH 版本选择已变化，注册意向已失效且不复用").to_string());
+    }
     let profile = instance.profile_or_default();
     if intent.profile != profile {
         return Err(tr!("实例 Profile 已变化，注册意向已失效且不复用").to_string());
@@ -2654,7 +3354,9 @@ fn intent_binding_matches(
     if let Err(reason) = check_shape(instance) {
         return Err(shape_block_message(reason));
     }
-    if !path_equals(Path::new(&intent.dsh_home), &layout.instance_home(&instance.id)) {
+    if config::normalized_home_key(Path::new(&intent.dsh_home))
+        != config::normalized_home_key(&instance.resolved_home())
+    {
         return Err(tr!("实例 DSH_HOME 或自管设置已变化，注册意向已失效且不复用").to_string());
     }
     if intent.target_version != instance.version.trim() {
@@ -2861,8 +3563,31 @@ pub fn revoke_create_intent(settings: &Settings, instance_key: &str) -> Registra
 /// 不启动后台任务（返回值 `job` 恒为 `None`）。实际注册延后到所选 DSH 版本安装完成、
 /// 或实例首次可用/启动前，由 UI 调用 [`trigger_pending_registration`] 触发一次非阻塞任务。
 ///
-/// 若创建时发现目标版本/Profile/home 等不具备已验证条件，则不绑定意向；若只是缺少安装或
+/// 若创建时发现目标版本无效或 Profile/home 等不满足支持条件，则不绑定意向；若只是缺少安装或
 /// 环境暂未就绪，仍保留 `Pending` 意向以便条件满足后再触发。
+/// 版本不绑定具体版本号：只拒绝无效/缺失的版本，实际能力在触发时按目标实例运行时探测。
+fn intent_version_block(target_version: &str, global_version: Option<&str>) -> Option<String> {
+    let target_version = target_version.trim();
+    if target_version.is_empty() {
+        global_version
+            .map(str::trim)
+            .filter(|version| !valid_dsh_version(version))
+            .map(|version| {
+                trf!(
+                    "全局 DSH 版本 {} 无效；不绑定自动注册意向",
+                    sanitize_text(version)
+                )
+            })
+    } else if !valid_dsh_version(target_version) {
+        Some(trf!(
+            "目标 DSH 版本 {} 无效；不绑定自动注册意向",
+            sanitize_text(target_version)
+        ))
+    } else {
+        None
+    }
+}
+
 pub fn on_instance_created(
     settings: &Settings,
     instance_key: &str,
@@ -2900,36 +3625,33 @@ pub fn on_instance_created(
             }
         }
     };
-    if let Err(reason) = check_shape(instance) {
+    if let Err(reason) = check_target(settings, instance) {
         return IntentTriggerOutcome {
             status: intent_status_none(&instance.id, &profile, shape_block_message(reason)),
             job: None,
         };
     }
-    let target_version = instance.version.trim();
-    if !target_version.is_empty() && target_version != VERIFIED_DSH_VERSION {
+    if instance.is_uninstalled() {
         return IntentTriggerOutcome {
             status: intent_status_none(
                 &instance.id,
                 &profile,
-                trf!("目标 DSH 版本 {} 尚未验证；不绑定自动注册意向", target_version),
+                tr!("当前实例未安装 DSH，请先到「版本」安装。"),
             ),
             job: None,
         };
     }
-    if target_version.is_empty() {
-        if let Ok(Some(global_version)) = dsh::global_version() {
-            if global_version != VERIFIED_DSH_VERSION {
-                return IntentTriggerOutcome {
-                    status: intent_status_none(
-                        &instance.id,
-                        &profile,
-                        trf!("全局 DSH 版本 {} 尚未验证；不绑定自动注册意向", global_version),
-                    ),
-                    job: None,
-                };
-            }
-        }
+    let target_version = instance.version.trim();
+    let global_version = if target_version.is_empty() {
+        dsh::global_version().ok().flatten()
+    } else {
+        None
+    };
+    if let Some(message) = intent_version_block(target_version, global_version.as_deref()) {
+        return IntentTriggerOutcome {
+            status: intent_status_none(&instance.id, &profile, message),
+            job: None,
+        };
     }
     let names = names_for(&instance.id, &profile);
     let now = now_secs();
@@ -2948,7 +3670,9 @@ pub fn on_instance_created(
                         format_version: INTENT_FORMAT_VERSION,
                         instance_id: instance.id.clone(),
                         profile: profile.clone(),
-                        dsh_home: layout.instance_home(&instance.id).to_string_lossy().to_string(),
+                        dsh_home: config::normalized_home_path(&instance.resolved_home())
+                            .to_string_lossy()
+                            .to_string(),
                         target_version: target_version.to_string(),
                         authorization_mode: AuthorizationMode::ReadOnly,
                         created_at: now,
@@ -2977,14 +3701,14 @@ pub fn on_instance_created(
     };
     // 只做创建时的轻量条件检查（读入口/版本信息，不启动子进程、不写 Profile）。
     // 缺少安装或环境未就绪时保留 Pending 意向，等安装完成或首次可用时再触发。
-    let condition_message = check_local_prereqs(instance).err().map(|(_, message)| message);
+    let condition_message = check_local_prereqs(settings, instance).err().map(|(_, message)| message);
     IntentTriggerOutcome {
         status: intent_status_bound(instance, &intent, condition_message),
         job: None,
     }
 }
 
-/// 仅当存在与当前实例 + Profile + home + 版本选择绑定的 `Pending` 只读意向，且环境已验证可用时，
+/// 仅当存在与当前实例 + Profile + home + 版本选择绑定的 `Pending` 只读意向，且环境检查通过时，
 /// 才触发**一次**非阻塞注册任务（后台复用 [`spawn_register`]，固定只读）。
 ///
 /// UI 调用时机（满足其一即可，重复调用安全）：
@@ -3072,7 +3796,7 @@ pub fn trigger_pending_registration(
 
     // 2) 锁外做本地条件检查（不启动子进程、不写 Profile）：缺安装则保持 Pending。
     //    Node/pnpm 版本等较重检查放到后台任务里做，触发调用本身保持非阻塞。
-    if let Err((reason, message)) = check_local_prereqs(instance) {
+    if let Err((reason, message)) = check_local_prereqs(settings, instance) {
         let terminal = matches!(
             reason,
             BlockReason::UnsupportedPlatform
@@ -3080,6 +3804,7 @@ pub fn trigger_pending_registration(
                 | BlockReason::SharedOrCustomHome
                 | BlockReason::UnsupportedProfile
                 | BlockReason::UnsupportedDshVersion
+                | BlockReason::UnsupportedDshCli
         );
         let _guard = INTENT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut index, existed) = match load_intent_index(&layout, &instance.id) {
@@ -3231,6 +3956,7 @@ pub fn trigger_pending_registration(
                         | Some(BlockReason::SharedOrCustomHome)
                         | Some(BlockReason::UnsupportedProfile)
                         | Some(BlockReason::UnsupportedDshVersion)
+                        | Some(BlockReason::UnsupportedDshCli)
                 );
                 let result = RegistrationResult::base(
                     RegistrationCode::Blocked,
@@ -3313,7 +4039,8 @@ pub fn trigger_pending_registration(
 
 // ------------------------------------------------------------------ 只读查询
 
-/// 只读预检：完整判断目标是否满足已验证环境（含 Node/pnpm 版本探测；不写盘）。
+/// 只读预检：完整判断目标是否满足注册/维护环境（目标 DSH 版本、实际 CLI 能力与
+/// Node/pnpm 版本探测；Node engines 不匹配仅记警告；不写盘）。
 pub fn check_environment(settings: &Settings, instance_key: &str) -> EnvironmentCheck {
     let key = instance_key.trim();
     let Some(instance) = settings.find_instance(key) else {
@@ -3333,7 +4060,7 @@ pub fn check_environment(settings: &Settings, instance_key: &str) -> Environment
         block_reason: Some(reason),
         message: sanitize_text(&message),
     };
-    if let Err(reason) = check_shape(instance) {
+    if let Err(reason) = check_target(settings, instance) {
         return fail(reason, shape_block_message(reason));
     }
     if let Err(e) = Layout::from_env() {
@@ -3416,7 +4143,7 @@ pub fn status(settings: &Settings, instance_key: &str) -> RegistrationStatus {
             return out;
         }
     }
-    if let Err((reason, message)) = check_local_prereqs(instance) {
+    if let Err((reason, message)) = check_local_prereqs(settings, instance) {
         out.state = RegistrationState::Blocked;
         out.block_reason = Some(reason);
         out.message = sanitize_text(&message);
@@ -3439,7 +4166,7 @@ pub fn status(settings: &Settings, instance_key: &str) -> RegistrationStatus {
         };
     }
     // 无记录：提示未登记的旧条目/残留
-    let profile_dir = layout.profile_dir(&instance.id, &profile);
+    let profile_dir = profile_dir_for(&instance.resolved_home(), &profile);
     let bundle_dir = layout.bundle_dir(&instance.id, &names.profile_key);
     if bundle_dir.exists() {
         out.state = RegistrationState::Conflict;
@@ -3832,12 +4559,14 @@ fn classify_connection(
     layout: &Layout,
     instance_id: &str,
     profile: &str,
+    home: &Path,
     record: &ProfileRegistration,
 ) -> (ConnectionEvidence, bool, Option<u64>) {
     let host = load_host_run(layout, instance_id).filter(|h| {
         h.instance_id == instance_id
             && h.profile == profile
-            && path_equals(Path::new(&h.home), &layout.instance_home(instance_id))
+            && config::normalized_home_key(Path::new(&h.home))
+                == config::normalized_home_key(home)
     });
     let host_running = host
         .as_ref()
@@ -3898,6 +4627,24 @@ fn classify_connection(
     (ConnectionEvidence::None, host_running, None)
 }
 
+/// 启动器本次拉起的宿主是否仍在运行（有匹配的 host-run 状态且 PID 存活）。
+fn launcher_host_running(layout: &Layout, instance: &InstanceConfig, profile: &str) -> bool {
+    load_host_run(layout, &instance.id).is_some_and(|h| {
+        h.profile == profile
+            && config::normalized_home_key(Path::new(&h.home))
+                == config::normalized_home_key(&instance.resolved_home())
+            && pid_alive_any(h.host_pid)
+    })
+}
+
+/// 是否有外部启动的宿主在监听该实例端口（没有启动器注入的 host-run 状态）。
+/// 外部宿主永远不能被判定为「已连接」，运行期间也不自动修改配置。
+fn external_host_running(settings: &Settings, layout: &Layout, instance: &InstanceConfig) -> bool {
+    let (host, _) = config::url_host_port(&settings.url);
+    let listening = crate::webui::listening(&host, instance.port);
+    listening && !launcher_host_running(layout, instance, &instance.profile_or_default())
+}
+
 fn maintenance_state_key(state: MaintenanceState) -> &'static str {
     match state {
         MaintenanceState::Disabled => "disabled",
@@ -3906,6 +4653,8 @@ fn maintenance_state_key(state: MaintenanceState) -> &'static str {
         MaintenanceState::Connected => "connected",
         MaintenanceState::NeedsRepair => "needs_repair",
         MaintenanceState::Conflict => "conflict",
+        MaintenanceState::WaitingRestart => "waiting_restart",
+        MaintenanceState::LegacyShared => "legacy_shared",
     }
 }
 
@@ -3977,6 +4726,17 @@ fn maintenance_status_inner(
     };
     let names = names_for(&instance.id, &profile);
     let scope = maint_key(&instance.id, &names.profile_key);
+    // 遗留共享环境 / 非法 Profile / 自定义 HOME 未就绪：即使没有注册记录也要显示阻断状态。
+    if let Err(reason) = check_target(settings, instance) {
+        out.state = if reason == BlockReason::LegacySharedEnvironment {
+            MaintenanceState::LegacyShared
+        } else {
+            MaintenanceState::Conflict
+        };
+        out.message = sanitize_text(&shape_block_message(reason));
+        out.needs_user_action = true;
+        return out;
+    }
     let checking = allow_checking
         && maint_state(|s| {
             s.inflight
@@ -3996,10 +4756,12 @@ fn maintenance_status_inner(
             return out;
         }
     };
+    let home = instance.resolved_home();
+    let profile_dir = profile_dir_for(&home, &profile);
     let Some(record) = index.profiles.get(&names.profile_key).cloned() else {
         let bundle_dir = layout.bundle_dir(&instance.id, &names.profile_key);
         let untracked_bundle = bundle_dir.exists();
-        let untracked_profile = read_profile_manifest(&layout.profile_dir(&instance.id, &profile))
+        let untracked_profile = read_profile_manifest(&profile_dir)
             .map(|m| {
                 m.dependencies.contains_key(&names.package_name)
                     || m.bundles.iter().any(|b| b == &names.package_name)
@@ -4040,14 +4802,12 @@ fn maintenance_status_inner(
         }
         return out;
     }
-    if let Err(reason) = check_shape(instance) {
-        out.state = MaintenanceState::Conflict;
-        out.message = sanitize_text(&shape_block_message(reason));
-        out.needs_user_action = true;
-        return out;
-    }
-    if let Err((_reason, message)) = check_local_prereqs(instance) {
-        out.state = MaintenanceState::Conflict;
+    if let Err((reason, message)) = check_local_prereqs(settings, instance) {
+        out.state = if reason == BlockReason::LegacySharedEnvironment {
+            MaintenanceState::LegacyShared
+        } else {
+            MaintenanceState::Conflict
+        };
         out.message = sanitize_text(&message);
         out.needs_user_action = true;
         return out;
@@ -4117,23 +4877,30 @@ fn maintenance_status_inner(
         }
         return out;
     }
-    let (evidence, host_running, verified_at) = classify_connection(
-        &layout,
-        &instance.id,
-        &profile,
-        &record,
-    );
+    let (evidence, host_running, verified_at) =
+        classify_connection(&layout, &instance.id, &profile, &home, &record);
     out.evidence = evidence;
     out.host_running = host_running;
     if let Some(at) = verified_at {
         out.last_verified_at = Some(at);
     }
+    let external = external_host_running(settings, &layout, instance);
     out.state = if evidence == ConnectionEvidence::HostStatus {
         MaintenanceState::Connected
+    } else if external {
+        MaintenanceState::WaitingRestart
     } else {
         MaintenanceState::WaitingConnection
     };
-    out.message = sanitize_text(&connection_message(evidence, host_running));
+    let msg = if evidence == ConnectionEvidence::HostStatus {
+        connection_message(evidence, host_running)
+    } else if external {
+        tr!("检测到外部启动的 DSH 正在运行；重启宿主后生效。运行期间只检查、不自动修改配置。")
+            .to_string()
+    } else {
+        connection_message(evidence, host_running)
+    };
+    out.message = sanitize_text(&msg);
     if record.launcher_version != env!("CARGO_PKG_VERSION") {
         let upgrade = trf!(
             "启动器已升级（{} → {}）；受管配置格式兼容，未重写，旧进程请重连或下次启动生效",
@@ -4444,11 +5211,13 @@ fn check_locked(
             );
         }
     };
+    let home = instance.resolved_home();
+    let profile_dir = profile_dir_for(&home, &profile);
     let Some(mut record) = index.profiles.get(&names.profile_key).cloned() else {
         let mut status = maintenance_base_status(&instance.id, &profile);
         let bundle_dir = layout.bundle_dir(&instance.id, &names.profile_key);
         let untracked_bundle = bundle_dir.exists();
-        let untracked_profile = read_profile_manifest(&layout.profile_dir(&instance.id, &profile))
+        let untracked_profile = read_profile_manifest(&profile_dir)
             .map(|m| {
                 m.dependencies.contains_key(&names.package_name)
                     || m.bundles.iter().any(|b| b == &names.package_name)
@@ -4532,15 +5301,20 @@ fn check_locked(
         )
     };
 
-    if let Err(reason) = check_shape(instance) {
-        return finish_conflict(
-            &mut status,
-            &mut index,
-            &mut record,
-            shape_block_message(reason),
-        );
-    }
-    if let Err((_reason, message)) = check_local_prereqs(instance) {
+    if let Err((reason, message)) = check_local_prereqs(settings, instance) {
+        if reason == BlockReason::LegacySharedEnvironment {
+            status.state = MaintenanceState::LegacyShared;
+            status.needs_user_action = true;
+            status.message = sanitize_text(&message);
+            return maintenance_result(
+                MaintenanceCode::Conflict,
+                status,
+                message,
+                false,
+                false,
+                Vec::new(),
+            );
+        }
         return finish_conflict(&mut status, &mut index, &mut record, message);
     }
     let tc = match resolve_toolchain(instance) {
@@ -4576,7 +5350,7 @@ fn check_locked(
     }
     let out = run_dump_config_with_timeout(
         &tc,
-        &layout.instance_home(&instance.id),
+        &home,
         &profile,
         options.effective_timeout(),
     );
@@ -4694,7 +5468,8 @@ fn check_locked(
         if managed_fields_only_command_differs(&record_fields, &expected_fields) {
             let old_state = old_program_path_state(&record.program_path);
             let auto_eligible = old_state == OldProgramPath::Missing && record.auto_maintenance;
-            if allow_auto_repair && auto_eligible {
+            let external_waiting = external_host_running(settings, &layout, &instance);
+            if allow_auto_repair && auto_eligible && !external_waiting {
                 return repair_locked(
                     settings,
                     &instance.id,
@@ -4705,8 +5480,12 @@ fn check_locked(
             }
             status.state = MaintenanceState::NeedsRepair;
             status.can_repair = true;
-            status.needs_user_action = !auto_eligible;
-            status.message = sanitize_text(&match old_state {
+            status.needs_user_action = !(auto_eligible && !external_waiting);
+            let repair_msg = if external_waiting {
+                tr!("检测到外部启动的 DSH 正在运行；重启宿主后生效。运行期间只检查、不自动修改配置。")
+                    .to_string()
+            } else {
+                match old_state {
                 OldProgramPath::Missing => tr!(
                     "启动器路径已变化且旧程序已不存在；可在授权后修复注册"
                 ),
@@ -4716,7 +5495,10 @@ fn check_locked(
                 OldProgramPath::Inaccessible => tr!(
                     "旧启动器路径暂时无法访问；自动维护不会擅自切换，请确认后再修复"
                 ),
-            });
+                }
+                .to_string()
+            };
+            status.message = sanitize_text(&repair_msg);
             return finish_check_record(
                 &layout,
                 &mut index,
@@ -4743,18 +5525,29 @@ fn check_locked(
         );
     }
     let (evidence, host_running, verified_at) =
-        classify_connection(&layout, &instance.id, &profile, &record);
+        classify_connection(&layout, &instance.id, &profile, &home, &record);
     status.evidence = evidence;
     status.host_running = host_running;
     if let Some(at) = verified_at {
         status.last_verified_at = Some(at);
     }
+    let external = external_host_running(settings, &layout, &instance);
     status.state = if evidence == ConnectionEvidence::HostStatus {
         MaintenanceState::Connected
+    } else if external {
+        MaintenanceState::WaitingRestart
     } else {
         MaintenanceState::WaitingConnection
     };
-    status.message = sanitize_text(&connection_message(evidence, host_running));
+    let msg = if evidence == ConnectionEvidence::HostStatus {
+        connection_message(evidence, host_running)
+    } else if external {
+        tr!("检测到外部启动的 DSH 正在运行；重启宿主后生效。运行期间只检查、不自动修改配置。")
+            .to_string()
+    } else {
+        connection_message(evidence, host_running)
+    };
+    status.message = sanitize_text(&msg);
     if record.launcher_version != env!("CARGO_PKG_VERSION") {
         let upgrade = trf!(
             "启动器已升级（{} → {}）；受管配置格式兼容，未重写，旧进程请重连或下次启动生效",
@@ -4891,6 +5684,7 @@ fn repair_locked(
             );
         }
     };
+    let home = instance.resolved_home();
     let Some(mut record) = index.profiles.get(&names.profile_key).cloned() else {
         let mut status = maintenance_base_status(&instance.id, &profile);
         status.state = MaintenanceState::Disabled;
@@ -4970,15 +5764,20 @@ fn repair_locked(
         )
     };
 
-    if let Err(reason) = check_shape(instance) {
-        return finish_conflict(
-            &mut status,
-            &mut index,
-            &mut record,
-            shape_block_message(reason),
-        );
-    }
-    if let Err((_reason, message)) = check_local_prereqs(instance) {
+    if let Err((reason, message)) = check_local_prereqs(settings, instance) {
+        if reason == BlockReason::LegacySharedEnvironment {
+            status.state = MaintenanceState::LegacyShared;
+            status.needs_user_action = true;
+            status.message = sanitize_text(&message);
+            return maintenance_result(
+                MaintenanceCode::Conflict,
+                status,
+                message,
+                false,
+                false,
+                Vec::new(),
+            );
+        }
         return finish_conflict(&mut status, &mut index, &mut record, message);
     }
     let tc = match resolve_toolchain(instance) {
@@ -5014,7 +5813,7 @@ fn repair_locked(
     }
     let out = run_dump_config_with_timeout(
         &tc,
-        &layout.instance_home(&instance.id),
+        &home,
         &profile,
         options.effective_timeout(),
         );
@@ -5113,7 +5912,7 @@ fn repair_locked(
             record.config_updated_at = record.last_check.at.max(1);
         }
         let (evidence, host_running, verified_at) =
-            classify_connection(&layout, &instance.id, &profile, &record);
+            classify_connection(&layout, &instance.id, &profile, &home, &record);
         status.evidence = evidence;
         status.host_running = host_running;
         if let Some(at) = verified_at {
@@ -5235,7 +6034,7 @@ fn repair_locked(
     }
     let add_out = run_plugin_add(
         &tc,
-        &layout.instance_home(&instance.id),
+        &home,
         &profile,
         &bundle_dir,
         options.effective_timeout(),
@@ -5243,7 +6042,7 @@ fn repair_locked(
     // 超时/失败都先查询实际状态，不盲目重放写入。
     let inspect_out = run_dump_config_with_timeout(
         &tc,
-        &layout.instance_home(&instance.id),
+        &home,
         &profile,
         options.effective_timeout(),
     );
@@ -5353,7 +6152,7 @@ fn repair_locked(
         let restore_ok = restore_bundle_files(&bundle_dir, &old_pkg, &old_patch);
         let verify_out = run_dump_config_with_timeout(
             &tc,
-            &layout.instance_home(&instance.id),
+            &home,
             &profile,
             options.effective_timeout(),
         );
@@ -5779,8 +6578,8 @@ pub fn unregister_managed_for_instance(instance_id: &str) -> Result<usize, Strin
             id: id.to_string(),
             name: id.to_string(),
             profile: record.profile.clone(),
-            own_home: true,
-            home: String::new(),
+            own_home: false,
+            home: record.dsh_home.clone(),
             version: record.dsh_version.clone(),
             ..Default::default()
         });
@@ -5849,7 +6648,7 @@ pub fn disable_managed_for_instance(instance_id: &str) -> Result<usize, String> 
 // ------------------------------------------------------------------ 注册
 
 /// 用户显式注册（阻塞调用；界面请用 [`spawn_register`]）。默认只读，可写需
-/// `options.allow_write == true`。失败/冲突/未验证环境都不会写注册记录或覆盖既有条目。
+/// `options.allow_write == true`。失败/冲突/环境不满足都不会写注册记录或覆盖既有条目。
 pub fn register(
     settings: &Settings,
     instance_key: &str,
@@ -5864,11 +6663,33 @@ fn register_locked(
     instance_key: &str,
     options: &RegisterOptions,
 ) -> RegistrationResult {
+    register_locked_inner(settings, instance_key, options, false)
+}
+
+/// 权限变更事务失败回滚专用：允许按旧注册的原权限恢复（全局实例的旧只读记录），
+/// 仅用于 `apply_mcp_mode` 的“升级 Write 失败后恢复旧注册”，正常注册入口始终强制 Write。
+fn register_locked_legacy_restore(
+    settings: &Settings,
+    instance_key: &str,
+    options: &RegisterOptions,
+) -> RegistrationResult {
+    register_locked_inner(settings, instance_key, options, true)
+}
+
+fn register_locked_inner(
+    settings: &Settings,
+    instance_key: &str,
+    options: &RegisterOptions,
+    allow_legacy_restore: bool,
+) -> RegistrationResult {
     let key = instance_key.trim();
     let Some(instance) = settings.find_instance(key) else {
         return RegistrationResult::base(RegistrationCode::NotFound, key, "")
             .with_message(tr!("找不到实例"));
     };
+    let effective_options =
+        effective_register_options(instance, options, allow_legacy_restore);
+    let options = &effective_options;
     let profile = instance.profile_or_default();
     bump_maint_generation_for(&instance.id, &profile);
     let mk = |code: RegistrationCode, changed: bool| {
@@ -5880,6 +6701,10 @@ fn register_locked(
         Ok(layout) => layout,
         Err(e) => return mk(RegistrationCode::Blocked, false).with_message(e),
     };
+    // 注册是写入路径：遗留共享环境 / 非法 Profile / 自定义 HOME 未就绪一律阻断。
+    if let Err(reason) = check_target(settings, instance) {
+        return mk(RegistrationCode::Blocked, false).with_message(shape_block_message(reason));
+    }
     let tc = match resolve_toolchain(instance) {
         Ok(tc) => tc,
         Err((_reason, message)) => {
@@ -5891,8 +6716,8 @@ fn register_locked(
         Ok(value) => value,
         Err(e) => return mk(RegistrationCode::Conflict, false).with_message(e),
     };
-    let home = layout.instance_home(&instance.id);
-    let profile_dir = layout.profile_dir(&instance.id, &profile);
+    let home = instance.resolved_home();
+    let profile_dir = profile_dir_for(&home, &profile);
     let bundle_dir = layout.bundle_dir(&instance.id, &names.profile_key);
 
     // 已存在归属记录：只做一致性校验（幂等）或冲突提示，不覆盖。
@@ -5937,6 +6762,12 @@ fn register_locked(
         return mk(RegistrationCode::Conflict, false)
             .with_message(tr!("发现未登记的旧 Bundle 源目录；不覆盖，请先人工核实"));
     }
+    // Profile 缺失：先用官方 web 模板初始化唯一 Profile（不覆盖已有目录）；
+    // 初始化失败则安全阻断，不写注册记录。已有记录的实例保持原冲突/维护逻辑，不在此自动重建 Profile。
+    if let Err(e) = ensure_profile_ready(&tc.entry, instance) {
+        return mk(RegistrationCode::Blocked, false)
+            .with_message(sanitize_text(&trf!("初始化实例 Profile 失败：{}", e)));
+    }
     let manifest = match read_profile_manifest(&profile_dir) {
         Ok(manifest) => manifest,
         Err(e) => return mk(RegistrationCode::Conflict, false).with_message(e),
@@ -5953,7 +6784,12 @@ fn register_locked(
         }
     }
 
-    // 生成并写入本次新建的 Bundle 源（只有通过上面所有检查才会走到这里）。
+    // 写入前快照：并发检测与失败回滚都基于它（只含本次官方命令可能触碰的配置/锁文件）。
+    let snapshot = read_profile_snapshot(&profile_dir);
+    let before_manifest = snapshot.package_json.clone();
+    let timeout = options.effective_timeout();
+
+    // 生成并写入本次新建的 Bundle 源（只写启动器自己的 app-data 目录，不碰真实 Profile）。
     let registration_id = new_registration_id(&instance.id, &profile);
     let authorization = options.authorization();
     let spec = BundleSpec::from_layout(&layout, instance, &names, &registration_id, authorization);
@@ -5968,7 +6804,7 @@ fn register_locked(
     let digest = bundle_digest(&pkg_text, &patch_text);
     if let Err(e) = fs::create_dir_all(&home) {
         return mk(RegistrationCode::Failed, false)
-            .with_message(trf!("创建实例数据目录失败：{}", sanitize_io(&e)));
+            .with_message(trf!("创建 DSH_HOME 目录失败：{}", sanitize_io(&e)));
     }
     if let Err(e) = fs::create_dir_all(&bundle_dir) {
         return mk(RegistrationCode::Failed, false)
@@ -5984,8 +6820,30 @@ fn register_locked(
         return mk(RegistrationCode::Failed, false).with_message(e);
     }
 
+    // 预检/演练：在临时副本（复制清单与配置 + node_modules 只读链接）里加入本 Bundle，
+    // 运行目标 DSH 的 --dump-config 校验组合结果；真实 Profile 完全不动。
+    if let Err(message) = rehearse_registration_profile(
+        &tc,
+        &layout,
+        instance,
+        &names,
+        &bundle_dir,
+        &spec.managed_fields(),
+        timeout,
+    ) {
+        let _ = fs::remove_dir_all(&bundle_dir);
+        return mk(RegistrationCode::Conflict, false).with_message(message);
+    }
+
+    // 并发检测：从首次读取到正式写入之间 Profile 配置若被其它程序改动，放弃本次写入。
+    if read_profile_snapshot(&profile_dir) != snapshot {
+        let _ = fs::remove_dir_all(&bundle_dir);
+        return mk(RegistrationCode::Conflict, false).with_message(tr!(
+            "Profile 在检查后被其它程序修改；未写入，请重试"
+        ));
+    }
+
     // 只通过目标 DSH 的官方 plugin 接口写入 Profile。
-    let timeout = options.effective_timeout();
     let out = run_plugin_add(&tc, &home, &profile, &bundle_dir, timeout);
     if !out.ok() {
         let after = read_profile_manifest(&profile_dir).unwrap_or_default();
@@ -6002,19 +6860,77 @@ fn register_locked(
             trf!("执行 dsh plugin add 失败（退出码 {}）", exit_text(out.status))
         };
         if !trace {
+            let _ = restore_profile_snapshot(&profile_dir, &snapshot);
             let _ = fs::remove_dir_all(&bundle_dir);
             return result.with_message(trf!(
                 "{}；Profile 未发现已写入条目，已清理本次新建的 Bundle，未写入注册记录",
                 what
             ));
         }
+        let rolled = rollback_registration_write(
+            &tc,
+            &home,
+            &profile,
+            &profile_dir,
+            &bundle_dir,
+            &names.package_name,
+            &snapshot,
+            timeout,
+        );
+        if rolled {
+            return result.with_message(trf!(
+                "{}；已回滚本次受管条目并恢复 Profile 配置，未写入注册记录",
+                what
+            ));
+        }
         return result.with_message(trf!(
-            "{}；Profile 中可能已出现条目，已保留 Bundle 源文件以便检查，未写入注册记录",
+            "{}；Profile 中可能残留本次条目且回滚未确认成功，请人工检查",
             what
         ));
     }
 
-    // 官方接口成功：校验 Profile / Bundle / 组合配置后才写归属记录。
+    // 官方接口成功：先确认清单只改了启动器自己的受管部分。
+    let after_bytes = match fs::read(profile_dir.join("package.json")) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let rolled = rollback_registration_write(
+                &tc,
+                &home,
+                &profile,
+                &profile_dir,
+                &bundle_dir,
+                &names.package_name,
+                &snapshot,
+                timeout,
+            );
+            return mk(RegistrationCode::Failed, false).with_message(if rolled {
+                tr!("dsh plugin add 后无法读取 Profile 清单；已回滚本次修改").to_string()
+            } else {
+                tr!("dsh plugin add 后无法读取 Profile 清单；回滚未确认成功，请人工检查").to_string()
+            });
+        }
+    };
+    if let Err(reason) =
+        manifest_only_managed_changed(before_manifest.as_deref(), &after_bytes, &names.package_name)
+    {
+        let rolled = rollback_registration_write(
+            &tc,
+            &home,
+            &profile,
+            &profile_dir,
+            &bundle_dir,
+            &names.package_name,
+            &snapshot,
+            timeout,
+        );
+        return mk(RegistrationCode::Conflict, false).with_message(if rolled {
+            trf!("{}（已回滚本次修改）", reason)
+        } else {
+            trf!("{}（回滚未确认成功，请人工检查）", reason)
+        });
+    }
+
+    // 校验 Profile / Bundle / 组合配置后才写归属记录。
     let now = now_secs();
     let mut record = ProfileRegistration::new(
         &layout,
@@ -6029,36 +6945,68 @@ fn register_locked(
     );
     record.managed_fields_digest = managed_fields_digest(&spec.managed_fields());
     if let Err(reason) = verify_record(&record, &layout, instance, &names, true) {
-        let after = read_profile_manifest(&profile_dir).unwrap_or_default();
-        let trace = after.dependencies.contains_key(&names.package_name)
-            || after.bundles.iter().any(|b| b == &names.package_name);
-        if !trace {
-            let _ = fs::remove_dir_all(&bundle_dir);
-        }
-        return mk(RegistrationCode::Failed, false).with_message(trf!(
-            "dsh plugin add 返回成功但复核不一致：{}；未写入注册记录",
-            reason
-        ));
+        let rolled = rollback_registration_write(
+            &tc,
+            &home,
+            &profile,
+            &profile_dir,
+            &bundle_dir,
+            &names.package_name,
+            &snapshot,
+            timeout,
+        );
+        return mk(RegistrationCode::Failed, false).with_message(if rolled {
+            trf!(
+                "dsh plugin add 返回成功但复核不一致（{}）；已回滚本次修改，未写入注册记录",
+                reason
+            )
+        } else {
+            trf!(
+                "dsh plugin add 返回成功但复核不一致（{}）；回滚未确认成功，请人工检查",
+                reason
+            )
+        });
     }
     if let Err((code, message)) = composed_check(&tc, &layout, instance, &names, true) {
-        return mk(code, false).with_message(trf!(
-            "dsh plugin add 返回成功但组合配置复核未通过：{}；未写入注册记录",
-            message
-        ));
+        let rolled = rollback_registration_write(
+            &tc,
+            &home,
+            &profile,
+            &profile_dir,
+            &bundle_dir,
+            &names.package_name,
+            &snapshot,
+            timeout,
+        );
+        return mk(code, false).with_message(if rolled {
+            trf!(
+                "dsh plugin add 返回成功但组合配置复核未通过（{}）；已回滚本次修改，未写入注册记录",
+                message
+            )
+        } else {
+            trf!(
+                "dsh plugin add 返回成功但组合配置复核未通过（{}）；回滚未确认成功，请人工检查",
+                message
+            )
+        });
     }
     let mut next_index = index;
     next_index.profiles.insert(names.profile_key.clone(), record.clone());
     if let Err(e) = store_index(&layout, &instance.id, &next_index) {
-        // 记录写入失败：尝试通过官方接口撤回刚写入的 Profile 条目，避免无归属残留。
-        let rollback = run_plugin_remove(&tc, &home, &profile, &names.package_name, timeout);
-        let after = read_profile_manifest(&profile_dir).unwrap_or_default();
-        let clean = rollback.ok()
-            && !after.dependencies.contains_key(&names.package_name)
-            && !after.bundles.iter().any(|b| b == &names.package_name);
-        if clean {
-            let _ = fs::remove_dir_all(&bundle_dir);
+        // 记录写入失败：回滚本次刚写入的 Profile 条目与配置文件，避免无归属残留。
+        let rolled = rollback_registration_write(
+            &tc,
+            &home,
+            &profile,
+            &profile_dir,
+            &bundle_dir,
+            &names.package_name,
+            &snapshot,
+            timeout,
+        );
+        if rolled {
             return mk(RegistrationCode::Failed, false).with_message(trf!(
-                "写注册记录失败（{}）；已通过官方接口撤回 Profile 中的注册",
+                "写注册记录失败（{}）；已回滚 Profile 中的注册与配置",
                 e
             ));
         }
@@ -6112,8 +7060,8 @@ fn unregister_locked(settings: &Settings, instance_key: &str) -> RegistrationRes
         Ok(value) => value,
         Err(e) => return mk(RegistrationCode::Conflict).with_message(e),
     };
-    let home = layout.instance_home(&instance.id);
-    let profile_dir = layout.profile_dir(&instance.id, &profile);
+    let home = instance.resolved_home();
+    let profile_dir = profile_dir_for(&home, &profile);
     let bundle_dir = layout.bundle_dir(&instance.id, &names.profile_key);
 
     let Some(record) = index.profiles.get(&names.profile_key).cloned() else {
@@ -6222,6 +7170,165 @@ fn unregister_locked(settings: &Settings, instance_key: &str) -> RegistrationRes
     result
 }
 
+/// 该实例当前是否有任何受管注册记录（任意 Profile）。记录不可读时按「有」处理（安全侧）。
+pub fn has_registration_records(instance_id: &str) -> bool {
+    let id = instance_id.trim();
+    if id.is_empty() {
+        return false;
+    }
+    let Ok(layout) = Layout::from_env() else {
+        return true;
+    };
+    match load_index(&layout, id) {
+        Ok((index, existed)) => existed && !index.profiles.is_empty(),
+        Err(_) => true,
+    }
+}
+
+/// 按实例当前 `mcp` 模式执行自动注册/解除（阻塞调用；界面请用 [`spawn_apply_mcp_mode`]）。
+///
+/// - `Off`：若存在受管注册记录则解除（只移除启动器自己的条目），否则无操作；
+/// - 全局实例：无论设置里/入参怎么传，`mcp_mode()` 固定为 `Write`，始终按允许写入
+///   注册（已有只读记录走权限变更事务升级）；
+/// - 子实例 `ReadOnly` / `Write`：确保按对应权限注册；已注册其它权限时先解除再按新模式注册，
+///   新模式注册失败则尝试恢复原注册并如实报告；
+/// - `automatic=true`（启动器启动/启动实例前等自动路径）在外部启动的宿主正在运行时
+///   只检查、不改配置，返回等待重启提示；
+/// - 失败/冲突不覆盖既有配置，不留下半注册状态。
+pub fn apply_mcp_mode(settings: &Settings, instance_key: &str) -> RegistrationResult {
+    apply_mcp_mode_inner(settings, instance_key, false)
+}
+
+/// `apply_mcp_mode` 的自动路径：外部宿主运行期间只检查，不自动修改配置。
+pub fn auto_apply_mcp_mode(settings: &Settings, instance_key: &str) -> RegistrationResult {
+    apply_mcp_mode_inner(settings, instance_key, true)
+}
+
+fn apply_mcp_mode_inner(
+    settings: &Settings,
+    instance_key: &str,
+    automatic: bool,
+) -> RegistrationResult {
+    let _guard = OP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let key = instance_key.trim();
+    let Some(instance) = settings.find_instance(key) else {
+        return RegistrationResult::base(RegistrationCode::NotFound, key, "")
+            .with_message(tr!("找不到实例"));
+    };
+    let result = apply_mcp_mode_locked(settings, &instance, automatic);
+    log_mcp_mode_event(&instance, &result, automatic);
+    result
+}
+
+fn apply_mcp_mode_locked(
+    settings: &Settings,
+    instance: &InstanceConfig,
+    automatic: bool,
+) -> RegistrationResult {
+    let profile = instance.profile_or_default();
+    let mode = instance.mcp_mode();
+    if mode == McpMode::Off {
+        if !has_registration_records(&instance.id) {
+            return RegistrationResult::base(RegistrationCode::AlreadyUnregistered, &instance.id, &profile)
+                .with_message(tr!("该实例/Profile 尚未注册"));
+        }
+        return unregister_locked(settings, &instance.id);
+    }
+    let want_write = mode == McpMode::Write;
+    let options = if want_write {
+        RegisterOptions::with_write()
+    } else {
+        RegisterOptions::read_only()
+    };
+    if automatic {
+        if let Ok(layout) = Layout::from_env() {
+            if external_host_running(settings, &layout, instance) {
+                return RegistrationResult::base(RegistrationCode::Blocked, &instance.id, &profile)
+                    .with_message(tr!(
+                        "检测到外部启动的 DSH 正在运行；重启宿主后生效。运行期间只检查、不自动修改配置。"
+                    ));
+            }
+        }
+    }
+    let names = names_for(&instance.id, &profile);
+    let existing = Layout::from_env()
+        .and_then(|layout| load_index(&layout, &instance.id))
+        .ok()
+        .and_then(|(index, _)| index.profiles.get(&names.profile_key).cloned());
+    let Some(record) = existing else {
+        return register_locked(settings, &instance.id, &options);
+    };
+    let want_auth = if want_write {
+        AuthorizationMode::Write
+    } else {
+        AuthorizationMode::ReadOnly
+    };
+    if record.authorization_mode == want_auth {
+        return register_locked(settings, &instance.id, &options);
+    }
+    // 权限模式变化：先解除旧注册，再按新模式注册；失败时尽量恢复原权限，避免留下未注册状态。
+    let old_mode = record.authorization_mode;
+    let undo = unregister_locked(settings, &instance.id);
+    if !undo.ok {
+        return undo;
+    }
+    let result = register_locked(settings, &instance.id, &options);
+    if result.ok {
+        return result;
+    }
+    let restore_options = if old_mode.is_write() {
+        RegisterOptions::with_write()
+    } else {
+        RegisterOptions::read_only()
+    };
+    let restore = register_locked_legacy_restore(settings, &instance.id, &restore_options);
+    let mut failed = result;
+    if restore.ok {
+        let mode_text = if old_mode.is_write() { tr!("允许写入") } else { tr!("只读") };
+        let message = trf!("{}；已恢复原注册（{}）", failed.message, mode_text);
+        failed.message = sanitize_text(&message);
+    } else {
+        let message = trf!(
+            "{}；恢复原注册也失败：{}",
+            failed.message,
+            restore.message
+        );
+        failed.message = sanitize_text(&message);
+    }
+    failed
+}
+
+/// 自动注册/解除/修复类操作写入实例运行日志（MCP 来源）。
+fn log_mcp_mode_event(instance: &InstanceConfig, result: &RegistrationResult, automatic: bool) {
+    let Ok(layout) = Layout::from_env() else { return };
+    let profile = instance.profile_or_default();
+    let (level, outcome) = match (result.ok, result.code) {
+        (true, RegistrationCode::Registered) => (
+            MaintenanceEventLevel::Success,
+            if automatic { "auto_registered" } else { "registered" },
+        ),
+        (true, RegistrationCode::AlreadyRegistered) => {
+            (MaintenanceEventLevel::Info, "already_registered")
+        }
+        (true, RegistrationCode::Unregistered) => (MaintenanceEventLevel::Success, "unregistered"),
+        (true, RegistrationCode::AlreadyUnregistered) => {
+            (MaintenanceEventLevel::Info, "not_registered")
+        }
+        (false, RegistrationCode::Blocked) => (MaintenanceEventLevel::Warning, "blocked"),
+        (false, RegistrationCode::Conflict) => (MaintenanceEventLevel::Warning, "conflict"),
+        _ => (MaintenanceEventLevel::Error, "registration_failed"),
+    };
+    let _ = push_event(
+        &layout,
+        &instance.id,
+        &profile,
+        result.registration_id.as_deref(),
+        level,
+        outcome,
+        result.message.clone(),
+        None,
+    );
+}
 // ------------------------------------------------------------------ 非阻塞任务
 
 fn spawn_job<F>(work: F, notify: impl Fn() + Send + 'static) -> RegistrationJob
@@ -6264,6 +7371,26 @@ pub fn spawn_unregister(
     spawn_job(move || unregister(&settings, &key), notify)
 }
 
+/// 非阻塞按模式自动注册/解除：`automatic=true` 时外部宿主运行期间只检查不改配置。
+pub fn spawn_apply_mcp_mode(
+    settings: Settings,
+    instance_key: impl Into<String>,
+    automatic: bool,
+    notify: impl Fn() + Send + 'static,
+) -> RegistrationJob {
+    let key = instance_key.into();
+    spawn_job(
+        move || {
+            if automatic {
+                auto_apply_mcp_mode(&settings, &key)
+            } else {
+                apply_mcp_mode(&settings, &key)
+            }
+        },
+        notify,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6272,9 +7399,12 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
+    /// 历史验证版本（仅用于兼容性回归测试；产品代码不再绑定该版本）。
+    const LEGACY_DSH_VERSION: &str = "0.3.0-rc.2";
+
     fn test_root(tag: &str) -> PathBuf {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
+        let root = config::data_dir().join(format!(
             "dsh-lc-m5-test-{}-{}-{}",
             tag,
             std::process::id(),
@@ -6300,6 +7430,20 @@ mod tests {
         own_home: bool,
         home: &str,
     ) -> InstanceConfig {
+        // 单元测试不得落到真实 app data / 用户 ~/.dsh：own_home=true 且未给路径时，
+        // 生成一个本次测试专属的临时 DSH_HOME，并以自定义 HOME 的形式解析。
+        let (own_home, home) = if own_home && home.trim().is_empty() {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            (
+                false,
+                config::data_dir()
+                    .join(format!("dsh-lc-m5-home-{}-{}-{}", std::process::id(), id, seq))
+                    .to_string_lossy()
+                    .to_string(),
+            )
+        } else {
+            (own_home, home.to_string())
+        };
         InstanceConfig {
             id: id.to_string(),
             name: format!("name-{}", id),
@@ -6307,7 +7451,7 @@ mod tests {
             port: 3080,
             profile: profile.to_string(),
             own_home,
-            home: home.to_string(),
+            home,
             ..Default::default()
         }
     }
@@ -6351,6 +7495,185 @@ mod tests {
         assert!(!satisfies_range(parse_semver("24.24.0").unwrap(), "not a range"));
         assert_eq!(first_semver("v24.24.0\n"), parse_semver("24.24.0"));
         assert_eq!(first_semver("11.22.0 extra"), parse_semver("11.22.0"));
+    }
+
+    #[test]
+    fn dsh_version_gate_is_dynamic_and_invalid_versions_are_blocked() {
+        // 不绑定固定版本：旧 rc.2、当前 rc.4、后续版本都接受；无效/缺失版本仍拒绝。
+        for version in ["0.3.0-rc.2", "0.3.0-rc.4", "0.4.0", "9.9.9"] {
+            assert!(valid_dsh_version(version), "{version}");
+            assert!(intent_version_block(version, None).is_none(), "{version}");
+        }
+        for version in ["", "   ", "not-a-version", "0.3.0-rc.4 extra", "v"] {
+            assert!(!valid_dsh_version(version), "{version:?}");
+        }
+        // 目标版本为空 = 使用全局安装：全局尚未安装时保留意向；已安装但版本无效时拒绝。
+        assert!(intent_version_block("", None).is_none());
+        assert!(intent_version_block("", Some("0.3.0-rc.4")).is_none());
+        assert!(intent_version_block("", Some("0.3.0-rc.2")).is_none());
+        let bad_target = intent_version_block("not-a-version", None)
+            .expect("invalid target version must be blocked");
+        assert!(bad_target.contains("not-a-version"), "{bad_target}");
+        let bad_global = intent_version_block("", Some("not-a-version"))
+            .expect("invalid global version must be blocked");
+        assert!(bad_global.contains("not-a-version"), "{bad_global}");
+    }
+
+    #[test]
+    fn local_entry_version_check_accepts_rc4_and_future_but_blocks_invalid_or_missing() {
+        let root = test_root("entry-version");
+        let write_pkg = |dir: &Path, version: Option<&str>| -> PathBuf {
+            let pkg = dir.join("node_modules").join("@deepseek-ai").join("dsh");
+            fs::create_dir_all(pkg.join("lib")).unwrap();
+            let entry = pkg.join("lib").join("bin.js");
+            fs::write(&entry, "// fake dsh entry\n").unwrap();
+            let mut doc = serde_json::json!({
+                "name": "@deepseek-ai/dsh",
+                "engines": { "node": "^24.22.3 || >=26.13.1" }
+            });
+            if let Some(v) = version {
+                doc["version"] = serde_json::Value::String(v.to_string());
+            }
+            fs::write(pkg.join("package.json"), doc.to_string()).unwrap();
+            entry
+        };
+        for version in ["0.3.0-rc.2", "0.3.0-rc.4", "0.4.0", "9.9.9"] {
+            let entry = write_pkg(&root.join(version), Some(version));
+            assert_eq!(check_entry_version(&entry).as_deref(), Ok(version));
+        }
+        for (tag, value) in [
+            ("invalid", Some("not-a-version")),
+            ("missing", None),
+            ("empty", Some("")),
+        ] {
+            let entry = write_pkg(&root.join(tag), value);
+            let (reason, message) = check_entry_version(&entry).unwrap_err();
+            assert_eq!(reason, BlockReason::UnsupportedDshVersion, "{tag}: {message}");
+        }
+        // 没有目标 package.json：无法确认版本 → 安全拒绝（不写）。
+        let orphan = root.join("orphan").join("lib").join("bin.js");
+        fs::create_dir_all(orphan.parent().unwrap()).unwrap();
+        fs::write(&orphan, "//").unwrap();
+        assert_eq!(
+            check_entry_version(&orphan).unwrap_err().0,
+            BlockReason::DshEntryUnavailable
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn registration_cli_capability_probe_checks_commands_not_versions() {
+        // 0.3.0-rc.2 / 0.3.0-rc.4 的真实 `dsh --help` 都声明了这三项能力。
+        let rc4_help = "Usage: dsh [--profile] <name> [options] [app-args...]\n       dsh plugin --profile <name> <pnpm-args...>\nOptions:\n  --profile <name>               the profile under $DSH_HOME/profiles to boot\n  --dump-config                  print the composed profile tree and exit\n";
+        assert!(cli_help_supports_registration(rc4_help));
+        assert!(!cli_help_supports_registration("Usage: dsh [--profile] <name>"));
+        assert!(!cli_help_supports_registration("Usage: dsh plugin --profile web"));
+        assert!(!cli_help_supports_registration("Usage: dsh --profile web --help"));
+        assert!(!cli_help_supports_registration(""));
+    }
+
+    #[test]
+    fn node_engines_mismatch_is_only_a_warning() {
+        // 0.3.0-rc.4 engines.node（与 rc.2 相同）：只用于警告，不再阻断注册/维护。
+        let rc4_range = "^24.22.3 || >=26.13.1";
+        let v2416 = parse_semver("24.16.0").unwrap();
+        let v2424 = parse_semver("24.24.0").unwrap();
+        assert!(satisfies_range(v2424, rc4_range));
+        assert!(!satisfies_range(v2416, rc4_range));
+        // 不满足 engines 只产生警告文本（记录日志后继续用实际 Node 的 CLI 预检）。
+        assert!(node_engines_warning(v2416, "0.3.0-rc.4", Some(rc4_range)).is_some());
+        assert!(node_engines_warning(v2424, "0.3.0-rc.4", Some(rc4_range)).is_none());
+        // 未声明 engines / 不认识的 engines 语法同样只警告，不当作硬阻断。
+        assert!(node_engines_warning(v2416, "0.3.0-rc.4", None).is_some());
+        assert!(node_engines_warning(v2424, "x", Some("workspace:*")).is_some());
+        // 未来版本提高下限时仍按同一套范围解析生成警告。
+        let future_range = ">=26.13.1";
+        assert!(node_engines_warning(v2424, "future", Some(future_range)).is_some());
+        assert!(node_engines_warning(parse_semver("26.13.1").unwrap(), "future", Some(future_range)).is_none());
+    }
+
+    #[test]
+    fn profile_ensure_refuses_overwrite_and_handles_shipped_or_deferred() {
+        let root = test_root("profile-ensure");
+        let home = root.join("home");
+        fs::create_dir_all(home.join("profiles")).unwrap();
+        // 自带模板 Profile：不写入，交给 DSH 首次启动初始化。
+        let entry = dsh::DshEntry {
+            node: "cmd".into(),
+            entry: "noop".into(),
+            source: "test".into(),
+        };
+        assert_eq!(
+            ensure_profile_with_entry(&entry, &home, "web", true).unwrap(),
+            ProfileEnsure::Shipped
+        );
+        assert!(!home.join("profiles").join("web").exists());
+        // 自定义 HOME 不存在 / 没有 profiles 目录：拒绝，不擅自创建目录。
+        let missing = root.join("custom-missing");
+        assert!(ensure_profile_with_entry(&entry, &missing, "lc-x", false).is_err());
+        assert!(!missing.exists());
+        let custom = root.join("custom-empty");
+        fs::create_dir_all(&custom).unwrap();
+        assert!(ensure_profile_with_entry(&entry, &custom, "lc-x", false).is_err());
+        assert!(!custom.join("profiles").exists());
+        // 已有清单：Ready，不改动内容。
+        let ready = home.join("profiles").join("lc-ready");
+        fs::create_dir_all(&ready).unwrap();
+        fs::write(ready.join("package.json"), "{\"name\":\"keep\"}").unwrap();
+        assert_eq!(
+            ensure_profile_with_entry(&entry, &home, "lc-ready", false).unwrap(),
+            ProfileEnsure::Ready
+        );
+        assert_eq!(
+            fs::read_to_string(ready.join("package.json")).unwrap(),
+            "{\"name\":\"keep\"}"
+        );
+        // 目录存在但缺少 package.json：拒绝覆盖，保留现场。
+        let broken = home.join("profiles").join("lc-broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join("sentinel.txt"), "keep").unwrap();
+        assert!(ensure_profile_with_entry(&entry, &home, "lc-broken", false).is_err());
+        assert_eq!(
+            fs::read_to_string(broken.join("sentinel.txt")).unwrap(),
+            "keep"
+        );
+        assert!(!broken.join("package.json").exists());
+        // 非法 Profile 名拒绝。
+        assert!(ensure_profile_with_entry(&entry, &home, "../bad", true).is_err());
+        // 创建阶段：自定义 HOME 未就绪 / 无可用入口时延后，不启动 CLI、不写盘。
+        let inst_custom = InstanceConfig {
+            id: "inst9".into(),
+            name: "custom".into(),
+            profile: "lc-x".into(),
+            own_home: false,
+            home: custom.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ensure_profile_on_create(&inst_custom).unwrap(),
+            ProfileEnsure::Deferred
+        );
+        assert!(!custom.join("profiles").exists());
+        let inst_missing = InstanceConfig {
+            id: "inst8".into(),
+            profile: "lc-x".into(),
+            home: missing.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ensure_profile_on_create(&inst_missing).unwrap(),
+            ProfileEnsure::Deferred
+        );
+        let inst_shipped = InstanceConfig {
+            id: "inst7".into(),
+            profile: "web".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ensure_profile_on_create(&inst_shipped).unwrap(),
+            ProfileEnsure::Shipped
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -6476,23 +7799,57 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn shape_checks_block_unverified_targets() {
-        assert_eq!(
-            check_shape(&make_instance("global", "web", false, "")),
-            Err(BlockReason::GlobalInstance)
-        );
-        assert_eq!(check_shape(&make_instance("inst2", "web", true, "")), Ok(()));
-        assert_eq!(
-            check_shape(&make_instance("inst2", "tui", true, "")),
-            Err(BlockReason::UnsupportedProfile)
-        );
-        assert_eq!(
-            check_shape(&make_instance("inst2", "web", false, "")),
-            Err(BlockReason::SharedOrCustomHome)
-        );
-        let mut custom = make_instance("inst2", "web", true, "");
-        custom.home = "D:/custom/dsh".to_string();
-        assert_eq!(check_shape(&custom), Err(BlockReason::SharedOrCustomHome));
+    fn target_checks_allow_global_and_custom_home_but_block_legacy_shared_and_bad_profiles() {
+    let mut settings = Settings::default();
+        let global = make_global_instance();
+        settings.instances.push(global.clone());
+        // 0.5.1：全局实例允许注册；任何合法 Profile 名都允许（不再限定 web）。
+        assert_eq!(check_target(&settings, &global), Ok(()));
+        let child = make_instance("inst2", "web", true, "");
+        fs::create_dir_all(child.resolved_home().join("profiles")).unwrap();
+        settings.instances.push(child.clone());
+        assert_eq!(check_target(&settings, &child), Ok(()));
+        let mut tui = make_instance("inst2", "tui", true, "");
+        fs::create_dir_all(tui.resolved_home().join("profiles")).unwrap();
+        assert_eq!(check_target(&settings, &tui), Ok(()));
+        tui.profile = "bad/name".into();
+        assert_eq!(check_target(&settings, &tui), Err(BlockReason::UnsupportedProfile));
+        // 与其它实例共用 HOME（旧配置）→ 遗留共享环境，双方都阻断自动注册/维护。
+        let shared = make_instance("inst4", "other", false, &child.home);
+        settings.instances.push(shared.clone());
+        assert_eq!(check_target(&settings, &shared), Err(BlockReason::LegacySharedEnvironment));
+        assert_eq!(check_target(&settings, &child), Err(BlockReason::LegacySharedEnvironment));
+        settings.instances.retain(|i| i.id != "inst4");
+        assert_eq!(check_target(&settings, &child), Ok(()));
+        // 自定义 DSH_HOME 不存在/未初始化 → 安全拒绝，不写半成品。
+        let custom = InstanceConfig {
+            id: "inst9".into(),
+            name: "custom".into(),
+            profile: "custom-p".into(),
+            home: "D:/dsh-051-nonexistent-home".into(),
+            own_home: false,
+            ..Default::default()
+        };
+        assert_eq!(check_home_ready(&custom), Err(BlockReason::HomeNotInitialized));
+    }
+
+    #[test]
+    fn global_registration_options_force_write_but_allow_legacy_rollback() {
+        let global = make_global_instance();
+        let readonly = RegisterOptions::read_only();
+        let forced = effective_register_options(&global, &readonly, false);
+        assert!(forced.allow_write, "正常入口不得把全局实例注册为只读");
+        assert_eq!(forced.timeout, readonly.timeout);
+        let custom = RegisterOptions::read_only().with_timeout(Duration::from_secs(7));
+        let forced = effective_register_options(&global, &custom, false);
+        assert!(forced.allow_write);
+        assert_eq!(forced.timeout, Duration::from_secs(7));
+        let restore = effective_register_options(&global, &readonly, true);
+        assert!(!restore.allow_write, "升级失败回滚时才允许恢复旧只读注册");
+        // 子实例仍按调用方选项（默认只读 / 显式写入）。
+        let child = InstanceConfig { id: "inst2".into(), name: "c".into(), ..Default::default() };
+        assert!(!effective_register_options(&child, &RegisterOptions::read_only(), false).allow_write);
+        assert!(effective_register_options(&child, &RegisterOptions::with_write(), false).allow_write);
     }
 
     #[test]
@@ -6566,13 +7923,20 @@ mod tests {
                 ..Default::default()
             },
         ];
+        let expected_version = dsh::global_version()
+            .expect("read global DSH version")
+            .expect("global DSH package version");
         let env_check = check_environment(&settings, "inst2");
         assert!(env_check.eligible, "check_environment blocked: {:?}", env_check);
-        assert!(env_check.message.contains(VERIFIED_DSH_VERSION), "{:?}", env_check);
+        assert!(
+            env_check.message.contains(&expected_version),
+            "env message missing actual DSH version {expected_version}: {:?}",
+            env_check
+        );
         let st = status(&settings, "inst2");
         assert_eq!(st.state, RegistrationState::NotRegistered, "{:?}", st);
         let names = names_for("inst2", "web");
-        let profile_dir = layout.profile_dir("inst2", "web");
+        let profile_dir = profile_dir_for(&settings.find_instance("inst2").unwrap().resolved_home(), "web");
         let bundle_dir = layout.bundle_dir("inst2", &names.profile_key);
         let record_path = layout.record_file("inst2");
 
@@ -6597,7 +7961,7 @@ mod tests {
         assert_eq!(rec["authorization_mode"], "read_only");
         assert_eq!(rec["auto_maintenance"], false);
         assert_eq!(rec["last_verified_at"], Value::Null);
-        assert_eq!(rec["dsh_version"], VERIFIED_DSH_VERSION);
+        assert_eq!(rec["dsh_version"].as_str(), Some(expected_version.as_str()));
         assert_eq!(rec["transport"], "stdio");
         let patch_path = bundle_dir.join("cordis.patch.yml");
         let patch = fs::read_to_string(&patch_path).unwrap();
@@ -6775,6 +8139,97 @@ mod tests {
         assert!(!layout.record_file("inst4").exists());
     }
 
+    /// W63 端到端（隔离环境，DSH_LAUNCH_CONSOLE_M5_IT=1）：把全局实例的注册记录改造成
+    /// 旧版本的“只读记录 + 只读 Bundle”，验证自动路径按现有权限变更事务升级为 Write。
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the isolated M5 e2e environment (DSH_LAUNCH_CONSOLE_M5_IT=1)"]
+    fn e2e_global_legacy_readonly_record_upgrades_to_write() {
+        assert_eq!(
+            std::env::var("DSH_LAUNCH_CONSOLE_M5_IT").as_deref(),
+            Ok("1"),
+            "set DSH_LAUNCH_CONSOLE_M5_IT=1 and run in the isolated harness environment"
+        );
+        let layout = Layout::from_env().expect("layout");
+        let mut settings = Settings::default();
+        settings.url = "http://127.0.0.1:3199".to_string();
+        settings.profile = "web".to_string();
+        settings.instances = vec![Settings::global_instance(3199, "web")];
+        let pk = profile_key("web");
+
+        let initial = register(&settings, "global", &RegisterOptions::with_write());
+        assert!(
+            initial.ok && initial.code == RegistrationCode::Registered,
+            "initial global write register failed: {initial:?}"
+        );
+        assert_eq!(initial.authorization_mode, Some(AuthorizationMode::Write));
+
+        // 构造与旧版本完全一致的只读注册：记录/Bundle 权限为 ReadOnly，摘要按新内容重算。
+        let (mut idx, _) = load_index(&layout, "global").unwrap();
+        let rec = idx.profiles.get_mut(&pk).unwrap();
+        rec.authorization_mode = AuthorizationMode::ReadOnly;
+        let legacy_spec = BundleSpec::from_record(rec, &layout, "global");
+        let legacy_pkg = legacy_spec.package_json().unwrap();
+        let legacy_patch = legacy_spec.cordis_patch().unwrap();
+        assert!(!legacy_patch.contains("--allow-write"), "{legacy_patch}");
+        let bundle_dir = layout.bundle_dir("global", &pk);
+        atomic_write(&bundle_dir.join("package.json"), legacy_pkg.as_bytes()).unwrap();
+        atomic_write(&bundle_dir.join("cordis.patch.yml"), legacy_patch.as_bytes()).unwrap();
+        rec.managed_digest = bundle_digest(&legacy_pkg, &legacy_patch);
+        rec.managed_fields_digest = managed_fields_digest(&legacy_spec.managed_fields());
+        store_index(&layout, "global", &idx).unwrap();
+
+        let legacy_doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(layout.record_file("global")).unwrap())
+                .unwrap();
+        assert_eq!(
+            legacy_doc["profiles"][pk.as_str()]["authorization_mode"],
+            "read_only"
+        );
+        let legacy_status = status(&settings, "global");
+        assert!(
+            legacy_status.state == RegistrationState::Registered,
+            "legacy record should be valid before upgrade: {legacy_status:?}"
+        );
+
+        // 旧设置把全局写成 Off，也只是读入值；自动注册路径必须按 Write 升级旧只读记录。
+        let mut legacy_settings = settings.clone();
+        legacy_settings.instances[0].mcp = Some(McpMode::Off);
+        let upgraded = auto_apply_mcp_mode(&legacy_settings, "global");
+        assert!(
+            upgraded.ok && upgraded.code == RegistrationCode::Registered,
+            "legacy global read-only upgrade failed: {upgraded:?}"
+        );
+        assert_eq!(
+            upgraded.authorization_mode,
+            Some(AuthorizationMode::Write),
+            "global must upgrade to Write: {upgraded:?}"
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(layout.record_file("global")).unwrap())
+                .unwrap();
+        assert_eq!(
+            doc["profiles"][pk.as_str()]["authorization_mode"],
+            "write"
+        );
+        let new_patch = fs::read_to_string(bundle_dir.join("cordis.patch.yml")).unwrap();
+        assert!(
+            new_patch.contains("'--allow-write'"),
+            "upgraded global Bundle must allow write: {new_patch}"
+        );
+        assert_eq!(
+            maintenance_status(&legacy_settings, "global").state,
+            crate::integration::MaintenanceState::WaitingConnection,
+            "global write record is valid and waits for host proof"
+        );
+        let undo = unregister(&legacy_settings, "global");
+        assert!(
+            undo.ok && undo.code == RegistrationCode::Unregistered,
+            "cleanup global registration failed: {undo:?}"
+        );
+        println!("GLOBAL_LEGACY_READONLY_UPGRADE=PASS");
+    }
+
     #[test]
     fn intent_roundtrip_binding_and_stale_reconcile() {
         let root = test_root("intent");
@@ -6785,7 +8240,7 @@ mod tests {
             format_version: INTENT_FORMAT_VERSION,
             instance_id: "inst2".to_string(),
             profile: "web".to_string(),
-            dsh_home: layout.instance_home("inst2").to_string_lossy().to_string(),
+            dsh_home: instance.resolved_home().to_string_lossy().to_string(),
             target_version: String::new(),
             authorization_mode: AuthorizationMode::ReadOnly,
             created_at: 111,
@@ -6971,7 +8426,7 @@ mod tests {
             format_version: INTENT_FORMAT_VERSION,
             instance_id: instance.id.clone(),
             profile,
-            dsh_home: layout.instance_home(&instance.id).to_string_lossy().to_string(),
+            dsh_home: instance.resolved_home().to_string_lossy().to_string(),
             target_version: target_version.to_string(),
             authorization_mode: AuthorizationMode::ReadOnly,
             created_at: now,
@@ -7340,7 +8795,7 @@ mod tests {
         let tc = resolve_toolchain(&instance).expect("toolchain");
         let add_old = run_plugin_add(
             &tc,
-            &layout.instance_home("inst2"),
+            &instance.resolved_home(),
             "web",
             &bundle_dir,
             Duration::from_secs(120),
@@ -7391,7 +8846,7 @@ mod tests {
         store_index(&layout, "inst2", &idx).unwrap();
         let add_old = run_plugin_add(
             &tc,
-            &layout.instance_home("inst2"),
+            &instance.resolved_home(),
             "web",
             &bundle_dir,
             Duration::from_secs(120),
@@ -7424,7 +8879,7 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!layout.record_file("inst2").exists());
         assert!(!bundle_dir.exists());
-        let manifest = read_profile_manifest(&layout.profile_dir("inst2", "web")).unwrap();
+        let manifest = read_profile_manifest(&profile_dir_for(&instance.resolved_home(), "web")).unwrap();
         assert!(!manifest.dependencies.contains_key(&names_for("inst2", "web").package_name));
         assert_eq!(
             maintenance_status(&settings, "inst2").state,
@@ -7483,7 +8938,8 @@ mod tests {
             .clone();
         let host_pid = std::process::id();
         let run1 = "m53-e2e-host-run-1";
-        note_host_started("inst2", "web", host_pid, run1).unwrap();
+        let test_home = settings.find_instance("inst2").unwrap().resolved_home();
+        note_host_started("inst2", "web", &test_home, host_pid, run1).unwrap();
 
         // A) 只握手（initialize + tools/list）：等待连接，不能标已连接。
         let (mut child, mut stdin, mut reader) =
@@ -7543,7 +8999,7 @@ mod tests {
 
         // D) 宿主重新启动（新运行标识）：旧回执过期，回到等待连接。
         let run2 = "m53-e2e-host-run-2";
-        note_host_started("inst2", "web", host_pid, run2).unwrap();
+        note_host_started("inst2", "web", &test_home, host_pid, run2).unwrap();
         let chk = check_registration(&settings, "inst2");
         assert_eq!(chk.status.evidence, ConnectionEvidence::StaleReceipt, "{:?}", chk);
         assert_eq!(
@@ -7665,7 +9121,7 @@ mod tests {
             reg_id.to_string(),
             AuthorizationMode::ReadOnly,
             "raw-digest".to_string(),
-            VERIFIED_DSH_VERSION.to_string(),
+            LEGACY_DSH_VERSION.to_string(),
             100,
             "registered".to_string(),
         );
@@ -7676,7 +9132,7 @@ mod tests {
             format_version: MAINTENANCE_FORMAT_VERSION,
             instance_id: "inst2".to_string(),
             profile: "web".to_string(),
-            home: layout.instance_home("inst2").to_string_lossy().to_string(),
+            home: instance.resolved_home().to_string_lossy().to_string(),
             host_pid,
             run_hash: run_hash.clone(),
             started_at: 100,
@@ -7709,7 +9165,7 @@ mod tests {
         )
         .unwrap();
         let (evidence, running, verified) =
-            classify_connection(&layout, "inst2", "web", &record);
+            classify_connection(&layout, "inst2", "web", &instance.resolved_home(), &record);
         assert_eq!(evidence, ConnectionEvidence::Handshake);
         assert!(running);
         assert_eq!(verified, None);
@@ -7733,7 +9189,7 @@ mod tests {
         )
         .unwrap();
         let (evidence, running, verified) =
-            classify_connection(&layout, "inst2", "web", &record);
+            classify_connection(&layout, "inst2", "web", &instance.resolved_home(), &record);
         assert_eq!(evidence, ConnectionEvidence::HostStatus);
         assert!(running);
         assert_eq!(verified, Some(250));
@@ -7746,7 +9202,7 @@ mod tests {
             serde_json::to_string(&receipt).unwrap().as_bytes(),
         )
         .unwrap();
-        let (evidence, _, _) = classify_connection(&layout, "inst2", "web", &record);
+        let (evidence, _, _) = classify_connection(&layout, "inst2", "web", &instance.resolved_home(), &record);
         assert_eq!(evidence, ConnectionEvidence::DirectProbe);
 
         // 旧宿主运行的过期回执。
@@ -7758,7 +9214,7 @@ mod tests {
             serde_json::to_string(&receipt).unwrap().as_bytes(),
         )
         .unwrap();
-        let (evidence, _, _) = classify_connection(&layout, "inst2", "web", &record);
+        let (evidence, _, _) = classify_connection(&layout, "inst2", "web", &instance.resolved_home(), &record);
         assert_eq!(evidence, ConnectionEvidence::StaleReceipt);
 
         // 修复前旧 MCP 进程的回执也不算当前连接。
@@ -7769,7 +9225,7 @@ mod tests {
             serde_json::to_string(&receipt).unwrap().as_bytes(),
         )
         .unwrap();
-        let (evidence, _, _) = classify_connection(&layout, "inst2", "web", &record);
+        let (evidence, _, _) = classify_connection(&layout, "inst2", "web", &instance.resolved_home(), &record);
         assert_eq!(evidence, ConnectionEvidence::StaleReceipt);
         let _ = fs::remove_dir_all(&root);
     }
@@ -7788,7 +9244,7 @@ mod tests {
             reg_id.to_string(),
             AuthorizationMode::ReadOnly,
             "raw-digest".to_string(),
-            VERIFIED_DSH_VERSION.to_string(),
+            LEGACY_DSH_VERSION.to_string(),
             100,
             "registered".to_string(),
         );
@@ -7889,5 +9345,137 @@ mod tests {
         assert_eq!(read_events(&small_layout, "inst2").len(), 2);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&small);
+    }
+
+    #[test]
+    fn record_stays_valid_when_dsh_version_changes() {
+        let root = test_root("record-version");
+        let layout = test_layout(&root);
+        let mut instance = make_instance("inst2", "web", true, "");
+        let names = names_for("inst2", "web");
+        let spec = BundleSpec::from_layout(
+            &layout,
+            &instance,
+            &names,
+            "reg-ver",
+            AuthorizationMode::ReadOnly,
+        );
+        let pkg = spec.package_json().unwrap();
+        let patch = spec.cordis_patch().unwrap();
+        let bundle_dir = layout.bundle_dir("inst2", &names.profile_key);
+        fs::create_dir_all(&bundle_dir).unwrap();
+        atomic_write(&bundle_dir.join("package.json"), pkg.as_bytes()).unwrap();
+        atomic_write(&bundle_dir.join("cordis.patch.yml"), patch.as_bytes()).unwrap();
+
+        // 记录保存的是注册当时的 DSH 版本；升级目标 DSH 后不应因版本不同而被拒绝。
+        for (record_version, target_version) in [
+            ("0.3.0-rc.2", "0.3.0-rc.4"),
+            ("0.3.0-rc.4", "0.4.0"),
+            ("0.4.0", "0.4.0"),
+            ("0.3.0-rc.2", "0.3.0-rc.2"),
+        ] {
+            instance.version = target_version.to_string();
+            let record = ProfileRegistration::new(
+                &layout,
+                &instance,
+                &names,
+                "reg-ver".to_string(),
+                AuthorizationMode::ReadOnly,
+                bundle_digest(&pkg, &patch),
+                record_version.to_string(),
+                123,
+                "已注册".to_string(),
+            );
+            verify_record_files(&record, &layout, &instance, &names, true)
+                .unwrap_or_else(|e| panic!("record {record_version} vs target {target_version}: {e}"));
+        }
+
+        // 无效/缺失版本仍视为损坏记录并拒绝。
+        for bad in ["", "not-a-version"] {
+            let record = ProfileRegistration::new(
+                &layout,
+                &instance,
+                &names,
+                "reg-ver".to_string(),
+                AuthorizationMode::ReadOnly,
+                bundle_digest(&pkg, &patch),
+                bad.to_string(),
+                123,
+                "已注册".to_string(),
+            );
+            assert!(
+                verify_record_files(&record, &layout, &instance, &names, true).is_err(),
+                "{bad:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_only_managed_changed_rejects_unrelated_profile_edits() {
+        let pkg = "@dsh-launch-console/mcp-p-web-abc";
+        let before = br#"{"name":"dsh-profile-web","dependencies":{"other":"link:D:/other"},"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","other"]}}}"#;
+        let after = br#"{"name":"dsh-profile-web","dependencies":{"other":"link:D:/other","@dsh-launch-console/mcp-p-web-abc":"link:C:/bundle"},"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","other","@dsh-launch-console/mcp-p-web-abc"]}}}"#;
+        assert!(manifest_only_managed_changed(Some(before), after, pkg).is_ok());
+        // 其它依赖被改动 → 不能当作只有受管条目变化。
+        let changed_other = br#"{"name":"dsh-profile-web","dependencies":{"other":"link:D:/evil","@dsh-launch-console/mcp-p-web-abc":"link:C:/bundle"},"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","other","@dsh-launch-console/mcp-p-web-abc"]}}}"#;
+        assert!(manifest_only_managed_changed(Some(before), changed_other, pkg).is_err());
+        // 其它 plugin 被移除 → 同样拒绝。
+        let removed_other = br#"{"name":"dsh-profile-web","dependencies":{"@dsh-launch-console/mcp-p-web-abc":"link:C:/bundle"},"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","@dsh-launch-console/mcp-p-web-abc"]}}}"#;
+        assert!(manifest_only_managed_changed(Some(before), removed_other, pkg).is_err());
+        // 首次初始化（无旧清单）允许（没有可比较的旧内容）。
+        let fresh = br#"{"name":"dsh-profile-web","dependencies":{"@dsh-launch-console/mcp-p-web-abc":"link:C:/bundle"},"dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","@dsh-launch-console/mcp-p-web-abc"]}}}"#;
+        assert!(manifest_only_managed_changed(None, fresh, pkg).is_ok());
+    }
+
+    #[test]
+    fn profile_snapshot_restores_files_touched_by_plugin_add() {
+        let root = test_root("snapshot");
+        let profile_dir = root.join("profile");
+        fs::create_dir_all(&profile_dir).unwrap();
+        fs::write(profile_dir.join("package.json"), b"{\"name\":\"before\"}").unwrap();
+        fs::write(profile_dir.join("cordis.patch.yml"), b"# user patch\n").unwrap();
+        let snapshot = read_profile_snapshot(&profile_dir);
+        // 模拟 plugin add 改写了 package.json / lock，并新建了 pnpm-workspace。
+        fs::write(profile_dir.join("package.json"), b"{\"name\":\"after\"}").unwrap();
+        fs::write(profile_dir.join("pnpm-lock.yaml"), b"lock").unwrap();
+        fs::write(profile_dir.join("pnpm-workspace.yaml"), b"ws").unwrap();
+        restore_profile_snapshot(&profile_dir, &snapshot).unwrap();
+        assert_eq!(fs::read(profile_dir.join("package.json")).unwrap(), b"{\"name\":\"before\"}");
+        assert_eq!(fs::read(profile_dir.join("cordis.patch.yml")).unwrap(), b"# user patch\n");
+        assert!(!profile_dir.join("pnpm-lock.yaml").exists());
+        assert!(!profile_dir.join("pnpm-workspace.yaml").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_host_detected_only_when_port_listens_without_launcher_host_run() {
+        let root = test_root("external-host");
+        let layout = test_layout(&root);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut instance = make_instance("inst2", "web", true, "");
+        instance.port = port;
+        let settings = Settings { url: "http://127.0.0.1:1".to_string(), ..Default::default() };
+        assert!(external_host_running(&settings, &layout, &instance));
+        assert!(!launcher_host_running(&layout, &instance, "web"));
+        // 写入匹配的 host-run 状态（当前进程 PID 存活）→ 视为启动器拉起的宿主，不算外部宿主。
+        let run = "test-host-run";
+        let state = HostRunState {
+            format_version: MAINTENANCE_FORMAT_VERSION,
+            instance_id: "inst2".to_string(),
+            profile: "web".to_string(),
+            home: instance.resolved_home().to_string_lossy().to_string(),
+            host_pid: std::process::id(),
+            run_hash: host_run_hash(run),
+            started_at: 1,
+            launcher_version: "test".to_string(),
+        };
+        fs::create_dir_all(layout.integration_dir("inst2")).unwrap();
+        fs::write(layout.host_run_file("inst2"), serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(launcher_host_running(&layout, &instance, "web"));
+        assert!(!external_host_running(&settings, &layout, &instance));
+        drop(listener);
+        let _ = fs::remove_dir_all(&root);
     }
 }

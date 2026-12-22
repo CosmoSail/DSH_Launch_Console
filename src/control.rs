@@ -22,6 +22,11 @@ use serde_json::{json, Value};
 
 use crate::config;
 use crate::settings::{self, InstanceConfig, Settings};
+use crate::{tr, trf};
+
+fn default_install_timeout_secs() -> u64 {
+    crate::dsh::DEFAULT_INSTALL_TIMEOUT_SECS
+}
 
 // ------------------------------------------------------------------ 退出码
 
@@ -86,6 +91,10 @@ pub enum Command {
         profile: Option<String>,
         #[serde(default)]
         version: Option<String>,
+        /// 显式安装状态覆盖（MCP 创建固定为 None；CLI 显式 none/global/version）。
+        /// 缺省时保持旧 CLI 行为（推荐版本/空版本=全局）。
+        #[serde(default)]
+        install: Option<settings::DshInstallState>,
         #[serde(default)]
         home: Option<String>,
         #[serde(default)]
@@ -96,6 +105,15 @@ pub enum Command {
         ephemeral: bool,
         #[serde(default)]
         ttl_secs: Option<u64>,
+        #[serde(default)]
+        mcp: Option<settings::McpMode>,
+    },
+    /// 为某个子实例自有目录安装指定 DSH 版本，成功后把实例切换到该 managed 版本。
+    Install {
+        target: String,
+        version: String,
+        #[serde(default = "default_install_timeout_secs")]
+        timeout_secs: u64,
     },
     Update {
         target: String,
@@ -111,6 +129,8 @@ pub enum Command {
         home: Option<String>,
         #[serde(default)]
         own_home: Option<bool>,
+        #[serde(default)]
+        mcp: Option<settings::McpMode>,
     },
     Delete {
         target: String,
@@ -236,7 +256,7 @@ fn parse_instance(
     timeout_secs: &mut u64,
 ) -> Result<Command, CtlError> {
     let Some(sub) = args.first().map(|s| s.as_str()) else {
-        return Err(CtlError::usage("instance 需要子命令（list/show/create/update/delete/start/stop/open/wait）"));
+        return Err(CtlError::usage("instance 需要子命令（list/show/create/update/install/delete/start/stop/open/wait）"));
     };
     let rest = &args[1..];
     match sub {
@@ -292,6 +312,7 @@ fn parse_instance(
             let mut parent = None;
             let mut ephemeral = false;
             let mut ttl_secs = None;
+            let mut mcp: Option<settings::McpMode> = None;
             let mut i = 0;
             while i < rest.len() {
                 let a = rest[i].as_str();
@@ -313,6 +334,12 @@ fn parse_instance(
                     "--profile" => profile = Some(next("--profile")?),
                     "--dsh-version" | "--version" => version = Some(next("--dsh-version")?),
                     "--home" => home = Some(next("--home")?),
+                    "--mcp" => {
+                        let v = next("--mcp")?;
+                        mcp = Some(settings::McpMode::parse(&v).ok_or_else(|| {
+                            CtlError::usage("--mcp 只能是 off / read_only / write")
+                        })?);
+                    }
                     "--parent" => parent = Some(next("--parent")?),
                     "--own-home" => {
                         if let Some(v) = rest.get(i + 1).filter(|v| *v == "true" || *v == "false") {
@@ -332,16 +359,33 @@ fn parse_instance(
                 i += 1;
             }
             let name = name.ok_or_else(|| CtlError::usage("instance create 需要 --name <名字>"))?;
+            // CLI 显式语义：--dsh-version none = 明确不安装；global / 空串 = 全局；
+            // 具体版本 = Managed。省略 --dsh-version = 旧 CLI 默认（推荐版本）。
+            let mut install = None;
+            if let Some(v) = version.as_deref() {
+                let t = v.trim();
+                if t.is_empty() || t.eq_ignore_ascii_case("global") {
+                    version = Some(String::new());
+                    install = Some(settings::DshInstallState::Global);
+                } else if t.eq_ignore_ascii_case("none") {
+                    version = None;
+                    install = Some(settings::DshInstallState::None);
+                } else {
+                    install = Some(settings::DshInstallState::Managed { version: t.to_string() });
+                }
+            }
             Ok(Command::Create {
                 name,
                 port,
                 profile,
                 version,
+                install,
                 home,
                 own_home,
                 parent,
                 ephemeral,
                 ttl_secs,
+                mcp,
             })
         }
         "update" => {
@@ -357,6 +401,7 @@ fn parse_instance(
             let mut version = None;
             let mut home = None;
             let mut own_home = None;
+            let mut mcp: Option<settings::McpMode> = None;
             let mut i = 1;
             while i < rest.len() {
                 let a = rest[i].as_str();
@@ -382,12 +427,65 @@ fn parse_instance(
                         let v = next("--own-home")?;
                         own_home = Some(parse_bool(&v)?);
                     }
+                    "--mcp" => {
+                        let v = next("--mcp")?;
+                        mcp = Some(settings::McpMode::parse(&v).ok_or_else(|| {
+                            CtlError::usage("--mcp 只能是 off / read_only / write")
+                        })?);
+                    }
                     other => return Err(CtlError::usage(format!("未知参数：{}", other))),
                 }
                 i += 1;
             }
-            ensure_update_fields(&name, &port, &profile, &version, &home, &own_home)?;
-            Ok(Command::Update { target: first, name, port, profile, version, home, own_home })
+            ensure_update_fields(&name, &port, &profile, &version, &home, &own_home, &mcp)?;
+            Ok(Command::Update { target: first, name, port, profile, version, home, own_home, mcp })
+        }
+        "install" => {
+            let Some(target) = rest.first().cloned() else {
+                return Err(CtlError::usage("instance install 需要 <id|名字> --dsh-version <版本>"));
+            };
+            if target.starts_with("--") {
+                return Err(CtlError::usage("instance install 需要 <id|名字> --dsh-version <版本>"));
+            }
+            let mut version: Option<String> = None;
+            *timeout_secs = crate::dsh::DEFAULT_INSTALL_TIMEOUT_SECS;
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--dsh-version" | "--version" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| CtlError::usage("--dsh-version 缺少值"))?;
+                        version = Some(v.clone());
+                    }
+                    "--timeout" => {
+                        i += 1;
+                        let v = rest
+                            .get(i)
+                            .ok_or_else(|| CtlError::usage("--timeout 缺少值"))?;
+                        *timeout_secs = parse_duration(v)?;
+                    }
+                    other => return Err(CtlError::usage(format!("未知参数：{}", other))),
+                }
+                i += 1;
+            }
+            let version = version.ok_or_else(|| {
+                CtlError::usage("instance install 需要 --dsh-version <具体版本号>")
+            })?;
+            if version.trim().is_empty()
+                || version.trim().eq_ignore_ascii_case("none")
+                || version.trim().eq_ignore_ascii_case("global")
+            {
+                return Err(CtlError::usage(
+                    "instance install 的 --dsh-version 必须是具体非空版本号（不接受 none / global / 空串）",
+                ));
+            }
+            Ok(Command::Install {
+                target,
+                version: version.trim().to_string(),
+                timeout_secs: *timeout_secs,
+            })
         }
         "start" => {
             let mut target = None;
@@ -498,6 +596,7 @@ pub fn ensure_update_fields(
     version: &Option<String>,
     home: &Option<String>,
     own_home: &Option<bool>,
+    mcp: &Option<settings::McpMode>,
 ) -> Result<(), CtlError> {
     if name.is_none()
         && port.is_none()
@@ -505,9 +604,10 @@ pub fn ensure_update_fields(
         && version.is_none()
         && home.is_none()
         && own_home.is_none()
+        && mcp.is_none()
     {
         return Err(CtlError::usage(
-            "instance update 至少要给一个要改的字段（--name/--port/--profile/--version/--home/--own-home）",
+            "instance update 至少要给一个要改的字段（--name/--port/--profile/--version/--home/--own-home/--mcp）",
         ));
     }
     Ok(())
@@ -558,6 +658,12 @@ pub fn parse_duration(v: &str) -> Result<u64, CtlError> {
 
 // ------------------------------------------------------------------ 执行后端
 
+/// `instance_install` 的共享核心返回给调用方的安装结果。
+#[derive(Debug, Clone)]
+pub struct InstallOutcome {
+    pub already_installed: bool,
+}
+
 /// CLI（离线）与 GUI（在线）共用的执行入口需要的运行时能力。
 pub trait Backend {
     fn settings(&self) -> &Settings;
@@ -587,12 +693,55 @@ pub trait Backend {
     fn on_create(&mut self, cfg: &InstanceConfig) {
         let _ = cfg;
     }
+    /// 新建实例后、落盘前确保 Profile 可用（默认执行官方 DSH 初始化；测试后端可覆盖为 no-op）。
+    fn ensure_profile_on_create(&self, cfg: &InstanceConfig) -> Result<(), CtlError> {
+        crate::integration::ensure_profile_on_create(cfg)
+            .map(|_| ())
+            .map_err(CtlError::conflict)
+    }
     fn on_update(&mut self, cfg: &InstanceConfig) {
         let _ = cfg;
     }
     fn on_delete(&mut self, id: &str) {
         let _ = id;
     }
+    /// 按实例当前的 MCP 模式执行（或启动）自动注册/解除。默认同步执行（离线后端）；
+    /// GUI 后端应改为后台任务，避免阻塞 UI 线程。返回的结果会附在 create/update 的 JSON 里。
+    fn mcp_apply(
+        &mut self,
+        cfg: &InstanceConfig,
+    ) -> Result<Option<crate::integration::RegistrationResult>, CtlError> {
+        // 离线后端同步执行：Off 会解除已有受管注册；ReadOnly/Write 会按模式注册。
+        Ok(Some(crate::integration::apply_mcp_mode(self.settings(), &cfg.id)))
+    }
+    /// 实际把版本装进实例自有目录（默认实现：调用 dsh 的带锁/暂存/超时/回滚安装核心）。
+    /// 在线路径由调用进程执行文件操作；GUI 线程不会收到长阻塞的安装请求。
+    fn install_dsh(
+        &mut self,
+        cfg: &InstanceConfig,
+        version: &str,
+        timeout_secs: u64,
+    ) -> Result<InstallOutcome, CtlError> {
+        let node = crate::dsh::resolve_node().ok_or_else(|| {
+            CtlError::conflict(tr!(
+                "未找到 Node.js。装指定版本的 DSH 需要 Node.js（自带 npm）。"
+            ))
+        })?;
+        let timeout = Duration::from_secs(timeout_secs.max(1));
+        match crate::dsh::install_managed_version_with_timeout(
+            cfg.id.as_str(),
+            &node,
+            version,
+            timeout,
+            |_| {},
+        ) {
+            Ok(_) => Ok(InstallOutcome { already_installed: false }),
+            Err(e) if e.timed_out => Err(CtlError::new(EXIT_TIMEOUT, e.message)),
+            Err(e) => Err(CtlError::conflict(e.message)),
+        }
+    }
+    /// 安装配置已保存后的钩子（离线后端用于同步注册意向/维护状态）。
+    fn after_install(&mut self, _cfg: &InstanceConfig) {}
     fn settings_changed(&mut self) {}
 }
 
@@ -611,12 +760,22 @@ pub fn item_json<B: Backend>(b: &B, cfg: &InstanceConfig, secrets: bool) -> Valu
     } else {
         cfg.ttl_secs
     };
+    let state = cfg.install_state();
+    let version_json = match &state {
+        // 未安装：version 明确为 null（不再用空串兼作全局）。
+        settings::DshInstallState::None => Value::Null,
+        _ => json!(cfg.version.trim()),
+    };
     let mut v = json!({
         "id": cfg.id,
         "name": cfg.name,
         "port": cfg.port,
         "profile": cfg.profile_or_default(),
-        "version": cfg.version,
+        "version": version_json,
+        "dsh_install": state,
+        "dsh_installed": crate::dsh::instance_dsh_installed(cfg),
+        "mcp": cfg.mcp_mode().as_str(),
+        "legacy_shared": s.shared_environment_with(cfg).is_some(),
         "own_home": cfg.own_home,
         "home": cfg.resolved_home().display().to_string(),
         "parent_id": cfg.parent_id,
@@ -660,7 +819,7 @@ fn descendant_ids(s: &Settings, id: &str) -> Vec<String> {
 fn target_id(s: &Settings, key: &str) -> Result<String, CtlError> {
     s.find_instance(key)
         .map(|i| i.id.clone())
-        .ok_or_else(|| CtlError::not_found(format!("找不到实例：{}", key)))
+        .ok_or_else(|| CtlError::not_found(trf!("找不到实例：{}", key)))
 }
 
 /// 共用执行入口：CLI 离线路径与 GUI 在线路径都走这里，保证规则只有一份。
@@ -721,11 +880,13 @@ pub fn execute<B: Backend>(
             port,
             profile,
             version,
+            install,
             home,
             own_home,
             parent,
             ephemeral,
             ttl_secs,
+            mcp,
         } => cmd_create(
             b,
             caller,
@@ -733,12 +894,17 @@ pub fn execute<B: Backend>(
             port,
             profile,
             version,
+            install,
             home,
             own_home,
             parent,
             ephemeral,
             ttl_secs,
+            mcp,
         ),
+        Command::Install { target, version, timeout_secs } => {
+            cmd_install(b, caller, target, version, timeout_secs)
+        }
         Command::Update {
             target,
             name,
@@ -747,7 +913,8 @@ pub fn execute<B: Backend>(
             version,
             home,
             own_home,
-        } => cmd_update(b, caller, target, name, port, profile, version, home, own_home),
+            mcp,
+        } => cmd_update(b, caller, target, name, port, profile, version, home, own_home, mcp),
         Command::Delete {
             target,
             force,
@@ -755,7 +922,12 @@ pub fn execute<B: Backend>(
             keep_data,
         } => cmd_delete(b, caller, target, force, recursive, keep_data),
         Command::Start { target, no_browser, .. } => {
-            let id = target_id(b.settings(), &target)?;
+            let id = authorize_target_action(
+                b.settings(),
+                caller,
+                &target,
+                tr!("启动操作"),
+            )?;
             if b.is_running(&id) {
                 let cfg = b.settings().find_instance(&id).cloned().unwrap();
                 return Ok(item_json(b, &cfg, true));
@@ -772,7 +944,12 @@ pub fn execute<B: Backend>(
             Ok(item_json(b, &cfg, true))
         }
         Command::Stop { target, .. } => {
-            let id = target_id(b.settings(), &target)?;
+            let id = authorize_target_action(
+                b.settings(),
+                caller,
+                &target,
+                tr!("停止操作"),
+            )?;
             // 父实例停止时，它的 ephemeral 后代一并清理
             let eph: Vec<String> = {
                 let s = b.settings();
@@ -797,7 +974,12 @@ pub fn execute<B: Backend>(
             Ok(item_json(b, &cfg, true))
         }
         Command::Open { target } => {
-            let id = target_id(b.settings(), &target)?;
+            let id = authorize_target_action(
+                b.settings(),
+                caller,
+                &target,
+                tr!("打开操作"),
+            )?;
             b.open(&id)?;
             Ok(json!({
                 "id": id,
@@ -819,7 +1001,10 @@ pub fn execute<B: Backend>(
                 "auto_open_browser": s.auto_open_browser,
             }))
         }
-        Command::SettingsSet { key, value } => cmd_settings_set(b, &key, &value),
+        Command::SettingsSet { key, value } => {
+            ensure_caller_exists(b.settings(), caller, tr!("修改设置操作"))?;
+            cmd_settings_set(b, &key, &value)
+        }
     }
 }
 
@@ -845,16 +1030,49 @@ fn cmd_create<B: Backend>(
     port: Option<u16>,
     profile: Option<String>,
     version: Option<String>,
+    install: Option<settings::DshInstallState>,
     home: Option<String>,
     own_home: Option<bool>,
     parent: Option<String>,
     ephemeral: bool,
     ttl_secs: Option<u64>,
+    mcp: Option<settings::McpMode>,
 ) -> Result<Value, CtlError> {
+    // 身份有效性先于任何写入；失效 caller 不得被当作“没有 parent”悄悄绕过。
+    ensure_caller_exists(b.settings(), caller, tr!("创建操作"))?;
     let mut port = port;
-    let mut profile = profile;
-    let mut version = version;
-    let mut home = home;
+    let version = version;
+    let custom_home = home.map(|h| h.trim().to_string()).unwrap_or_default();
+    // `install == Some(...)` 是新的显式三态入口：
+    // - MCP create 固定传 Some(None)（未安装，不套推荐版本）；
+    // - CLI 的 --dsh-version none/global/V 在解析时映射成三态；
+    // - `install == None` 保持旧 CLI/测试调用语义：省略版本则推荐版本，空版本=全局。
+    let install_state: settings::DshInstallState = if let Some(s) = install {
+        s
+    } else if let Some(raw) = version.as_deref() {
+        let t = raw.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("global") {
+            settings::DshInstallState::Global
+        } else if t.eq_ignore_ascii_case("none") {
+            settings::DshInstallState::None
+        } else {
+            settings::DshInstallState::Managed { version: t.to_string() }
+        }
+    } else {
+        let rec = b.settings().recommended_version();
+        let t = rec.trim();
+        if t.is_empty() {
+            settings::DshInstallState::Global
+        } else {
+            settings::DshInstallState::Managed { version: t.to_string() }
+        }
+    };
+    if let settings::DshInstallState::Managed { version: v } = &install_state {
+        if !config::is_safe_version(v) {
+            return Err(CtlError::conflict(trf!("版本号不合法：{}", v)));
+        }
+    }
+    let explicit_none = matches!(install_state, settings::DshInstallState::None);
     let mut parent_id: Option<String> = None;
     {
         let s = b.settings();
@@ -865,18 +1083,15 @@ fn cmd_create<B: Backend>(
             Some(p) => s.validate_port(p, None).map_err(CtlError::conflict)?,
             None => s.suggest_port(),
         });
-        profile = Some(
-            profile
-                .map(|p| p.trim().to_string())
-                .filter(|p| !p.is_empty())
-                .unwrap_or_else(|| s.profile.trim().to_string()),
-        );
-        version = Some(
-            version
-                .map(|v| v.trim().to_string())
-                .unwrap_or_else(|| s.recommended_version()),
-        );
-        home = Some(home.map(|h| h.trim().to_string()).unwrap_or_default());
+        // 显式 Profile 先做语法校验；是否与同 HOME 的实例冲突要等实际 HOME 确定后再校验。
+        if let Some(p) = profile.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Settings::validate_profile_name(p).map_err(CtlError::conflict)?;
+        }
+        // 自定义 HOME 先做唯一性校验（含全局实例）；默认独立 HOME 在分配 id 后校验。
+        if !custom_home.is_empty() {
+            let hp = config::normalized_home_path(std::path::Path::new(&custom_home));
+            s.validate_home_for_instance(&hp, None).map_err(CtlError::conflict)?;
+        }
         if user_count(s) >= settings::MAX_INSTANCES {
             return Err(CtlError::conflict(format!(
                 "实例总数已达上限 {}：先删掉不再用的实例",
@@ -899,9 +1114,20 @@ fn cmd_create<B: Backend>(
                             parent_depth
                         )));
                     }
+                    if let Some(agent) = caller {
+                        let agent_cfg = s.find_instance(agent).expect("caller validated above");
+                        if !agent_cfg.is_global()
+                            && p.id != agent_cfg.id
+                            && !s.is_descendant_of(&p.id, &agent_cfg.id)
+                        {
+                            return Err(CtlError::conflict(tr!(
+                                "非全局调用者只能在自身或自己的后代下创建实例（不能选择祖先、global 或无关父实例）"
+                            )));
+                        }
+                    }
                     parent_id = Some(p.id.clone());
                 }
-                // 显式 --parent 写错要报错；caller 是环境变量，可能已过期，忽略即可
+                // 显式 --parent 写错要报错；caller 已在上方校验存在，正常不会走到这里。
                 None if explicit_parent.is_some() => {
                     return Err(CtlError::not_found(format!("找不到父实例：{}", key)))
                 }
@@ -909,7 +1135,7 @@ fn cmd_create<B: Backend>(
             }
         }
     }
-    let cfg = {
+    let (cfg, mcp_mode) = {
         let s = b.settings_mut();
         let mut n = s.instances.len() + 1;
         let taken = config::existing_instance_ids();
@@ -923,25 +1149,172 @@ fn cmd_create<B: Backend>(
             n += 1;
         }
         let id = format!("inst{}", n);
-        let cfg = InstanceConfig {
+        // 默认：子实例使用启动器为该实例分配的独立 DSH_HOME（instances/<id>/home），
+        // 不落在全局 ~/.dsh，也不与其它实例共享；显式 --own-home false 才回落到默认 DSH_HOME。
+        let own_home_flag = own_home.unwrap_or(custom_home.is_empty());
+        let home_path = if !custom_home.is_empty() {
+            config::normalized_home_path(std::path::Path::new(&custom_home))
+        } else if own_home_flag {
+            config::normalized_home_path(&config::instance_home_dir(&id))
+        } else {
+            config::normalized_home_path(&config::dsh_home())
+        };
+        s.validate_home_for_instance(&home_path, None)
+            .map_err(CtlError::conflict)?;
+        let profile_value = match profile.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => s
+                .validate_profile_for_home(&home_path, p, None)
+                .map_err(CtlError::conflict)?,
+            None => s.suggest_unique_profile(&home_path, &format!("lc-{}", id), None),
+        };
+        let mode = mcp.unwrap_or(settings::McpMode::Off);
+        let mut cfg = InstanceConfig {
             id,
             name,
-            version: version.unwrap_or_default(),
+            version: String::new(),
+            dsh_install: None,
             port: port.unwrap_or(0),
-            profile: profile.unwrap_or_default(),
-            own_home: own_home.unwrap_or(true),
-            home: home.unwrap_or_default(),
+            profile: profile_value,
+            own_home: own_home_flag,
+            home: custom_home,
+            mcp: Some(mode),
             parent_id,
             ephemeral,
             created_at: now_secs(),
             ttl_secs: if ephemeral { ttl_secs.unwrap_or(settings::DEFAULT_TTL_SECS) } else { 0 },
         };
-        s.instances.push(cfg.clone());
-        cfg
+        cfg.set_install_state(install_state.clone());
+        (cfg, mode)
     };
+    // 落盘前确保 Profile 存在（有可用 DSH 时用官方机制初始化；无可用入口/自定义 HOME 未初始化则延后）。
+    // 真实初始化失败会中止创建，不留下半成品实例。
+    // 明确「不安装」的创建保持快速：不跑 DSH/Profile 初始化，留待安装或首次启动自愈。
+    if !explicit_none {
+        b.ensure_profile_on_create(&cfg)?;
+    }
+    b.settings_mut().instances.push(cfg.clone());
     b.save_settings()?;
     b.on_create(&cfg);
-    Ok(item_json(b, &cfg, true))
+    let mut data = item_json(b, &cfg, true);
+    if mcp_mode != settings::McpMode::Off {
+        if let Some(r) = b.mcp_apply(&cfg)? {
+            data["mcp_result"] = serde_json::json!({
+                "code": r.code,
+                "ok": r.ok,
+                "changed": r.changed,
+                "timed_out": r.timed_out,
+                "profile": r.profile,
+                "authorization_mode": r.authorization_mode,
+                "message": r.message,
+            });
+        }
+    }
+    Ok(data)
+}
+
+
+/// 调用者（若存在）必须是当前设置里仍存在的实例；用于写操作入口，失效身份拒绝写入。
+fn ensure_caller_exists(
+    s: &Settings,
+    caller: Option<&str>,
+    action: &str,
+) -> Result<(), CtlError> {
+    let Some(agent) = caller else { return Ok(()) };
+    if s.find_instance(agent).is_none() {
+        return Err(CtlError::conflict(trf!(
+            "调用者实例不存在（{}）：不能执行{}",
+            agent,
+            action
+        )));
+    }
+    Ok(())
+}
+
+/// 统一的实例操作权限：调用者（若存在）必须存在；全局实例是所有非全局实例的母实例，
+/// 可操作任意非全局实例；非全局调用者只能操作自己 `parent_id` 链上的后代。
+/// update / delete / install / start / stop / open 共用，避免规则漂移。
+fn authorize_descendant_action(
+    s: &Settings,
+    caller: Option<&str>,
+    target_id: &str,
+    action: &str,
+) -> Result<(), CtlError> {
+    let Some(agent) = caller else { return Ok(()) };
+    let Some(agent_cfg) = s.find_instance(agent) else {
+        return Err(CtlError::conflict(trf!(
+            "调用者实例不存在（{}）：不能执行{}",
+            agent,
+            action
+        )));
+    };
+    if agent_cfg.id == target_id {
+        if agent_cfg.is_global() {
+            return Err(CtlError::conflict(trf!(
+                "全局实例不能对自己执行{}（请操作非全局实例）",
+                action
+            )));
+        }
+        return Err(CtlError::conflict(trf!(
+            "不能对自己执行{}（只能操作自己创建的后代实例）",
+            action
+        )));
+    }
+    if !s.is_descendant_of(target_id, &agent_cfg.id) {
+        return Err(CtlError::conflict(trf!(
+            "只能对自己创建的后代实例执行{}（不能操作祖先或无关实例）",
+            action
+        )));
+    }
+    Ok(())
+}
+
+/// 解析目标实例后复用同一后代授权 helper；用于 start/stop/open 的在线与离线预检。
+fn authorize_target_action(
+    s: &Settings,
+    caller: Option<&str>,
+    target: &str,
+    action: &str,
+) -> Result<String, CtlError> {
+    let id = target_id(s, target)?;
+    authorize_descendant_action(s, caller, &id, action)?;
+    Ok(id)
+}
+
+/// 启动前的安装状态校验（GUI 在线启动与离线 CLI/MCP 预检共用，统一业务码 4 与文案）。
+/// - `None`：明确未安装，绝不回落全局；
+/// - `Managed`：必须已装在该实例自管目录里；
+/// - `Global`：全局安装必须存在；全局实例固定按 `Global` 处理。
+pub fn start_precondition_error(cfg: &InstanceConfig) -> Option<CtlError> {
+    let state = if cfg.is_global() {
+        settings::DshInstallState::Global
+    } else {
+        cfg.install_state()
+    };
+    match state {
+        settings::DshInstallState::None => Some(CtlError::conflict(
+            tr!("当前实例未安装 DSH（安装状态：不安装）。请先安装一个版本后再启动。").to_string(),
+        )),
+        settings::DshInstallState::Managed { version } => {
+            let v = version.trim();
+            if crate::dsh::installed_managed_version(&cfg.id, v).is_none() {
+                Some(CtlError::conflict(trf!(
+                    "版本 {} 还没装到这个实例的自管目录",
+                    v
+                )))
+            } else {
+                None
+            }
+        }
+        settings::DshInstallState::Global => {
+            if crate::dsh::instance_dsh_installed(cfg) {
+                None
+            } else {
+                Some(CtlError::conflict(
+                    tr!("当前实例未安装 DSH，请先到「版本」安装。").to_string(),
+                ))
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -955,26 +1328,28 @@ fn cmd_update<B: Backend>(
     version: Option<String>,
     home: Option<String>,
     own_home: Option<bool>,
+    mcp: Option<settings::McpMode>,
 ) -> Result<Value, CtlError> {
     let id = target_id(b.settings(), &target)?;
-    // 权限：agent 只能改自己创建的后代；caller 解析不到就拒绝
-    if let Some(agent) = caller {
-        let s = b.settings();
-        let Some(agent_cfg) = s.find_instance(agent) else {
-            return Err(CtlError::conflict(format!(
-                "调用者实例不存在（{}）：拒绝修改",
-                agent
-            )));
-        };
-        if agent_cfg.id == id {
-            return Err(CtlError::conflict("不能修改自己的配置"));
-        }
-        if !s.is_descendant_of(&id, &agent_cfg.id) {
-            return Err(CtlError::conflict(
-                "只能修改自己创建的后代实例（不能改祖先或无关实例）",
-            ));
+    let is_global_target = b
+        .settings()
+        .find_instance(&id)
+        .map(|c| c.is_global())
+        .unwrap_or(false);
+    // 全局实例固定允许写入：即使调用者就是 global（自身保护在前面也会拒写），
+    // mcp=off/read_only 也优先给出明确的固定策略提示（业务码 4）。
+    if is_global_target {
+        if let Some(mode) = mcp {
+            if mode != settings::McpMode::Write {
+                return Err(CtlError::conflict(tr!(
+                    "全局实例固定为允许写入 MCP，不能设为关闭或只读"
+                )));
+            }
         }
     }
+    // 权限：agent 只能改自己创建的后代；caller 解析不到就拒绝
+    authorize_descendant_action(b.settings(), caller, &id, tr!("修改操作"))?;
+    let identity_changed;
     {
         let s = b.settings();
         let cfg = s.find_instance(&id).unwrap();
@@ -996,6 +1371,56 @@ fn cmd_update<B: Backend>(
             if p.trim().is_empty() {
                 return Err(CtlError::conflict("profile 不能为空"));
             }
+            Settings::validate_profile_name(p).map_err(CtlError::conflict)?;
+        }
+        // 计算候选 HOME 与 Profile（用于唯一性校验；实际写入在下面）。
+        let candidate_home = if let Some(h) = &home {
+            let t = h.trim();
+            if t.is_empty() {
+                // 清空自定义 HOME：子实例回到启动器分配的独立 HOME（own_home=true），
+                // 不再回落到与全局实例共享的 ~/.dsh。
+                let want_own = own_home.unwrap_or(true);
+                if cfg.is_global() || !want_own {
+                    config::dsh_home()
+                } else {
+                    config::instance_home_dir(&id)
+                }
+            } else {
+                config::normalized_home_path(std::path::Path::new(t))
+            }
+        } else if let Some(o) = own_home {
+            if o {
+                config::instance_home_dir(&id)
+            } else if !cfg.has_custom_home() {
+                config::dsh_home()
+            } else {
+                cfg.resolved_home()
+            }
+        } else {
+            cfg.resolved_home()
+        };
+        let candidate_profile = profile
+            .as_deref()
+            .map(|p| p.trim().to_string())
+            .unwrap_or_else(|| cfg.profile_or_default());
+        let old_home_key = config::normalized_home_key(&cfg.resolved_home());
+        let new_home_key = config::normalized_home_key(&candidate_home);
+        let old_profile = cfg.profile_or_default().trim().to_lowercase();
+        let new_profile = candidate_profile.trim().to_lowercase();
+        let home_changed = old_home_key != new_home_key;
+        identity_changed = home_changed || old_profile != new_profile;
+        if (home.is_some() || own_home.is_some()) && home_changed {
+            s.validate_home_for_instance(&candidate_home, Some(&id))
+                .map_err(CtlError::conflict)?;
+        }
+        if profile.is_some() || home_changed {
+            s.validate_profile_for_home(&candidate_home, &candidate_profile, Some(&id))
+                .map_err(CtlError::conflict)?;
+        }
+        if identity_changed && crate::integration::has_registration_records(&id) {
+            return Err(CtlError::conflict(
+                "该实例已注册 MCP：请先解除注册，再修改 Profile 或 DSH_HOME",
+            ));
         }
     }
     let new_name = match &name {
@@ -1006,11 +1431,6 @@ fn cmd_update<B: Backend>(
         ),
         None => None,
     };
-    let is_global_target = b
-        .settings()
-        .find_instance(&id)
-        .map(|c| c.is_global())
-        .unwrap_or(false);
     let sync_port = port;
     let sync_profile = profile.clone();
     let cfg = {
@@ -1026,13 +1446,32 @@ fn cmd_update<B: Backend>(
             cfg.profile = p.trim().to_string();
         }
         if let Some(v) = version {
-            cfg.version = v.trim().to_string();
+            let t = v.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("global") {
+                cfg.set_install_global();
+            } else if t.eq_ignore_ascii_case("none") {
+                cfg.set_install_none();
+            } else if !config::is_safe_version(t) {
+                return Err(CtlError::conflict(trf!("版本号不合法：{}", t)));
+            } else {
+                cfg.set_managed_version(t);
+            }
         }
         if let Some(h) = home {
             cfg.home = h.trim().to_string();
+            if cfg.home.is_empty() && !cfg.is_global() {
+                cfg.own_home = true;
+            }
         }
         if let Some(o) = own_home {
             cfg.own_home = o;
+        }
+        if let Some(mode) = mcp {
+            cfg.mcp = Some(mode);
+        }
+        // 全局实例的 MCP 固定 Write；即使本次未显式传 mcp，也顺手修复内存旧值。
+        if cfg.is_global() {
+            cfg.mcp = Some(settings::McpMode::Write);
         }
         cfg.clone()
     };
@@ -1054,7 +1493,103 @@ fn cmd_update<B: Backend>(
     b.on_update(&cfg);
     b.save_settings()?;
     let _ = crate::integration::on_instance_config_changed(b.settings(), &cfg.id);
-    Ok(item_json(b, &cfg, true))
+    let mut data = item_json(b, &cfg, true);
+    if mcp.is_some() || identity_changed {
+        if let Some(r) = b.mcp_apply(&cfg)? {
+            data["mcp_result"] = serde_json::json!({
+                "code": r.code,
+                "ok": r.ok,
+                "changed": r.changed,
+                "timed_out": r.timed_out,
+                "profile": r.profile,
+                "authorization_mode": r.authorization_mode,
+                "message": r.message,
+            });
+        }
+    }
+    Ok(data)
+}
+
+/// `instance_install` 的共享核心：权限校验→安装（或幂等）→选定 managed 版本→保存。
+/// CLI、MCP（离线与在线）都只走这一份规则；在线时文件操作在调用进程执行，
+/// 随后发一条短 `Update` 控制请求让 GUI 同步内存并合并配置（不阻塞 GUI 线程）。
+fn cmd_install<B: Backend>(
+    b: &mut B,
+    caller: Option<&str>,
+    target: String,
+    version: String,
+    timeout_secs: u64,
+) -> Result<Value, CtlError> {
+    let version = version.trim().to_string();
+    if version.is_empty()
+        || version.eq_ignore_ascii_case("none")
+        || version.eq_ignore_ascii_case("global")
+    {
+        return Err(CtlError::usage(tr!(
+            "instance_install 需要具体非空版本号（不接受 none / global / 空串）"
+        )));
+    }
+    if !config::is_safe_version(&version) {
+        return Err(CtlError::conflict(trf!("版本号不合法：{}", version)));
+    }
+    if !crate::dsh::is_concrete_version(&version) {
+        return Err(CtlError::conflict(trf!(
+            "版本号必须为具体版本号（如 0.3.0-rc.4），不接受 latest 或范围表达式：{}",
+            version
+        )));
+    }
+    let id = target_id(b.settings(), &target)?;
+    let cfg = b.settings().find_instance(&id).cloned().unwrap();
+    if cfg.is_global() {
+        return Err(CtlError::conflict(tr!(
+            "全局实例固定使用全局安装，不能为它安装自管版本"
+        )));
+    }
+    // 与 update/delete 同级：caller 必须仍存在，且目标必须是它的后代（拒绝自己/祖先/无关）。
+    authorize_descendant_action(b.settings(), caller, &id, tr!("安装版本操作"))?;
+
+    let prev_state = cfg.install_state();
+    let was_installed = crate::dsh::installed_managed_version(&id, &version).is_some();
+    let already_installed = if was_installed {
+        true
+    } else {
+        b.install_dsh(&cfg, &version, timeout_secs.max(1))?.already_installed
+    };
+
+    // 安装成功（或已是有效的同版本）后才切换配置；失败路径不会走到这里。
+    let updated = {
+        let s = b.settings_mut();
+        let Some(c) = s.instances.iter_mut().find(|i| i.id == id) else {
+            return Err(CtlError::not_found(trf!(
+                "安装完成后目标实例已不存在：{}",
+                id
+            )));
+        };
+        c.set_managed_version(version.clone());
+        c.clone()
+    };
+    let changed = prev_state
+        != settings::DshInstallState::Managed { version: version.clone() };
+    b.on_update(&updated);
+    b.save_settings()?;
+    b.after_install(&updated);
+
+    let mut data = item_json(b, &updated, true);
+    let message = if already_installed && !changed {
+        trf!("DSH {} 已安装并已选定，无需重复下载。", version)
+    } else if already_installed {
+        trf!("DSH {} 已安装，已切换到该版本。", version)
+    } else {
+        trf!("DSH {} 已安装到该实例并已选定。", version)
+    };
+    data["install_result"] = json!({
+        "ok": true,
+        "version": version,
+        "already_installed": already_installed,
+        "changed": changed,
+        "message": message,
+    });
+    Ok(data)
 }
 
 fn cmd_delete<B: Backend>(
@@ -1084,23 +1619,7 @@ fn cmd_delete<B: Backend>(
         return Err(CtlError::conflict("全局实例不能删除"));
     }
     // 权限：agent 只能删自己创建的后代；caller 解析不到就拒绝（防伪造 env 绕过）
-    if let Some(agent) = caller {
-        let s = b.settings();
-        let Some(agent_cfg) = s.find_instance(agent) else {
-            return Err(CtlError::conflict(format!(
-                "调用者实例不存在（{}）：拒绝删除",
-                agent
-            )));
-        };
-        if agent_cfg.id == id {
-            return Err(CtlError::conflict("不能删除自己"));
-        }
-        if !s.is_descendant_of(&id, &agent_cfg.id) {
-            return Err(CtlError::conflict(
-                "只能删除自己创建的后代实例（不能删祖先或无关实例）",
-            ));
-        }
-    }
+    authorize_descendant_action(b.settings(), caller, &id, tr!("删除操作"))?;
     if b.is_running(&id) && !force {
         return Err(CtlError::conflict(
             "实例正在运行：先 stop，或加 --force 强制停掉再删",
@@ -1280,6 +1799,8 @@ fn close_str(c: settings::CloseAction) -> &'static str {
 /// 启动器没开时：直接读写 settings.json；运行类命令返回 exit 5。
 struct Offline {
     settings: Settings,
+    /// 在线安装的调用进程先只做文件安装，不把快照写回（随后由 GUI 短 Update 合并配置）。
+    defer_save: bool,
 }
 
 impl Backend for Offline {
@@ -1327,6 +1848,9 @@ impl Backend for Offline {
         Ok(())
     }
     fn save_settings(&mut self) -> Result<(), CtlError> {
+        if self.defer_save {
+            return Ok(());
+        }
         self.settings.save().map_err(|e| {
             CtlError::new(EXIT_CONFLICT, format!("保存 settings.json 失败：{}", e))
         })
@@ -1356,19 +1880,42 @@ impl Backend for Offline {
     fn on_create(&mut self, cfg: &InstanceConfig) {
         let _ = crate::dsh::install_launcher_skill(&cfg.resolved_home());
     }
+    fn after_install(&mut self, cfg: &InstanceConfig) {
+        if !self.defer_save {
+            let _ = crate::integration::on_instance_config_changed(&self.settings, &cfg.id);
+        }
+    }
 }
 
 fn execute_offline(cmd: Command, caller: Option<String>) -> Result<Value, CtlError> {
-    // 运行类命令在没启动器时直接拒绝（不碰 settings.json）
-    if matches!(
-        cmd,
-        Command::Start { .. } | Command::Stop { .. } | Command::Open { .. } | Command::Wait { .. }
-    ) {
-        return Err(CtlError::not_running());
-    }
     let settings = Settings::load();
-    let mut backend = Offline { settings };
-    let result = execute(cmd, &mut backend, caller.as_deref());
+    let caller_ref = caller.as_deref();
+    // 运行类命令在离线也先做目标解析 + 后代授权，与在线共享控制核心一致；
+    // Wait 是只读观察，不新增后代限制。授权通过但未安装仍返回 4（明确提示），
+    // 其余离线运行命令保持既有“启动器未运行”业务码 5。
+    match &cmd {
+        Command::Start { target, .. } => {
+            let id = authorize_target_action(&settings, caller_ref, target, tr!("启动操作"))?;
+            if let Some(cfg) = settings.find_instance(&id) {
+                if let Some(e) = start_precondition_error(cfg) {
+                    return Err(e);
+                }
+            }
+            return Err(CtlError::not_running());
+        }
+        Command::Stop { target, .. } => {
+            let _ = authorize_target_action(&settings, caller_ref, target, tr!("停止操作"))?;
+            return Err(CtlError::not_running());
+        }
+        Command::Open { target } => {
+            let _ = authorize_target_action(&settings, caller_ref, target, tr!("打开操作"))?;
+            return Err(CtlError::not_running());
+        }
+        Command::Wait { .. } => return Err(CtlError::not_running()),
+        _ => {}
+    }
+    let mut backend = Offline { settings, defer_save: false };
+    let result = execute(cmd, &mut backend, caller_ref);
     result
 }
 
@@ -1484,10 +2031,14 @@ fn write_line(stream: &mut TcpStream, line: &str) -> std::io::Result<()> {
 
 /// 单条命令的 GUI 处理时限：删除大目录可能较久，给 70s；其余 10s。
 fn command_timeout(cmd: &Command) -> Duration {
-    if matches!(cmd, Command::Delete { .. }) {
-        Duration::from_secs(70)
-    } else {
-        Duration::from_secs(10)
+    match cmd {
+        Command::Delete { .. } => Duration::from_secs(70),
+        // 正常 dispatch 不会把 Install 发给 GUI（在调用进程按锁执行）：
+        // 这里只给直接走控制通道的调用留足超时余量，避免请求被误判超时。
+        Command::Install { timeout_secs, .. } => {
+            Duration::from_secs(timeout_secs.saturating_add(15))
+        }
+        _ => Duration::from_secs(10),
     }
 }
 
@@ -1638,8 +2189,101 @@ pub fn dispatch(inv: &Invocation, caller: Option<&str>) -> Result<Value, CtlErro
         Command::Help | Command::Version => {
             execute(cmd.clone(), &mut SettingsBackendStub, caller)
         }
+        // 安装可能持续数分钟：GUI 线程只处理短请求。在线时在**调用进程**里走同一份
+        // Command/Backend/execute 做文件安装（自带实例锁/暂存/超时），完成后发一条
+        // 很短的 Update 让 GUI 同步内存配置并落盘；GUI 线程始终不被安装阻塞。
+        Command::Install { .. } if running => install_online_in_caller(cmd, caller),
         _ if running => send_request(cmd, caller),
         _ => execute_offline(cmd.clone(), caller.map(|s| s.to_string())),
+    }
+}
+
+fn install_online_in_caller(cmd: &Command, caller: Option<&str>) -> Result<Value, CtlError> {
+    let Command::Install { version, .. } = cmd else {
+        unreachable!("install_online_in_caller only accepts Command::Install");
+    };
+    // 先以共享核心做校验/安装/幂等；此 backend 只 defer 落盘，不跳过任何校验。
+    let mut local = Offline { settings: Settings::load(), defer_save: true };
+    let local_data = execute(cmd.clone(), &mut local, caller)?;
+    let id = local_data
+        .get("id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let install_result = local_data
+        .get("install_result")
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    // 短控制请求：让 GUI 按其当前内存设置重新校验并切换 managed 版本；
+    // 不在调用进程直接保存旧快照，避免覆盖 GUI 在安装期间产生的其它设置改动。
+    let commit = Command::Update {
+        target: id.clone(),
+        name: None,
+        port: None,
+        profile: None,
+        version: Some(version.clone()),
+        home: None,
+        own_home: None,
+        mcp: None,
+    };
+    match send_request(&commit, caller) {
+        Ok(mut fresh) => {
+            if let Some(obj) = fresh.as_object_mut() {
+                obj.insert("install_result".to_string(), install_result);
+            }
+            Ok(fresh)
+        }
+        Err(e) if e.code == EXIT_NOT_RUNNING || !config::launcher_running() => {
+            // GUI 已退出/控制通道不可用：回退到重新加载磁盘最新设置后的离线提交。
+            let mut settings = Settings::load();
+            let Some(cfg) = settings.instances.iter_mut().find(|i| i.id == id) else {
+                return Err(CtlError::not_found(trf!(
+                    "安装完成后目标实例已不存在：{}",
+                    id
+                )));
+            };
+            cfg.set_managed_version(version.clone());
+            settings.save().map_err(|se| {
+                CtlError::new(
+                    EXIT_CONFLICT,
+                    trf!("DSH {} 已安装，但保存设置失败：{}", version, se),
+                )
+            })?;
+            let mut backend = Offline { settings, defer_save: false };
+            let mut fresh = execute(Command::Show { target: id }, &mut backend, caller)?;
+            if let Some(obj) = fresh.as_object_mut() {
+                obj.insert("install_result".to_string(), install_result);
+            }
+            Ok(fresh)
+        }
+        Err(e) => {
+            // 文件安装成功但短提交失败（极窄竞态：期间实例被删/父子关系变化等）：
+            // 若本次是全新安装且配置未切换，清理刚装好的版本目录，保持原配置/状态。
+            let newly_installed = local_data
+                .pointer("/install_result/already_installed")
+                .and_then(|v| v.as_bool())
+                == Some(false);
+            if newly_installed {
+                let target = config::instance_version_dir(&id, version);
+                let _ = std::fs::remove_dir_all(&target);
+            }
+            let detail = if newly_installed {
+                trf!(
+                    "DSH {} 已安装但未能切换到该版本（{}）；已回滚新安装的版本目录，原配置未改变，可重试。",
+                    version, e.message
+                )
+            } else {
+                trf!(
+                    "DSH {} 已安装但未能切换到该版本（{}）；原配置未改变，可重试。",
+                    version, e.message
+                )
+            };
+            Err(CtlError::new(
+                e.code,
+                detail,
+            ))
+        }
     }
 }
 
@@ -1760,11 +2404,13 @@ pub fn help_text() -> String {
   status
   instance list [--tree]
   instance show <id|名字>
-  instance create --name <名字> [--port N] [--profile P] [--dsh-version V]
-                  [--home 目录] [--own-home] [--parent <id|名字>]
+  instance create --name <名字> [--port N] [--profile P] [--dsh-version V|none|global]
+                  [--home 目录] [--mcp off|read_only|write] [--parent <id|名字>]
                   [--ephemeral] [--ttl 30m]
-  instance update <id|名字> [--name N] [--port N] [--profile P] [--dsh-version V]
-                  [--home 目录] [--own-home true|false]
+  instance update <id|名字> [--name N] [--port N] [--profile P] [--dsh-version V|none|global]
+                  [--home 目录] [--own-home true|false] [--mcp off|read_only|write]
+  instance install <id|名字> --dsh-version <具体版本号> [--timeout 600s]
+                   （同步等待；安装到该实例自有 versions 目录并选定它）
   instance delete <id|名字> [--force] [--recursive] [--keep-data]
   instance start <id|名字> [--no-wait] [--no-browser] [--timeout 60s]
   instance stop <id|名字> [--no-wait]
@@ -1779,14 +2425,37 @@ pub fn help_text() -> String {
 
 子命令里的 --dsh-version 可简写为 --version（上下文内不会和查程序版本冲突）；
 --version 只有作为**第一个参数**时才是"打印程序版本"。
-空版本（--dsh-version ""）= 用全局安装那一份 DSH，配这个实例自己的 DSH_HOME。
+DSH 安装状态为显式三态：none（不安装，不能启动，绝不回落全局）/ global（使用全局安装）/
+managed version（实例自有目录里的指定版本）。CLI create 省略 --dsh-version 保持旧默认
+（套用推荐版本；推荐版本为空时用全局）；--dsh-version "" 或 global = 全局；
+--dsh-version none = 明确不安装。MCP instance_create 固定创建「不安装」状态，
+旧 dsh_version 参数已移除；需要时调用 instance_install（13 个 MCP 工具之一）。
+instance install 仅接受具体非空版本号；已装同版本幂等成功；失败/超时会终止 npm 进程树、
+清理暂存并保持原配置与旧版本不变，超时退出码 6，可重试。在线（GUI 运行时）文件安装
+在调用进程按实例锁执行，完成后经短控制请求同步 GUI，不阻塞 GUI 线程（同步语义不变）。
+MCP 写操作（create/update/install/delete/start/stop/open/settings set）与 CLI 同级授权：
+需要 mcp --allow-write、托管身份有效；带调用身份时 caller=global 可管理任意非全局实例，
+非全局 caller 只能管理自己的后代；start/stop/open/update/install/delete 均拒绝自身、祖先、
+无关或 global 目标（caller=global 对非 global 除外），目标不存在返回 3，失效 caller 拒绝。
+无 caller 的第三方宿主在 --allow-write 下为用户级操作；只读观察（status/list/show/wait/
+settings get）对所有存在实例可用，不受后代范围限制。
+子实例默认使用启动器分配的独立 DSH_HOME（<数据目录>/instances/<id>/home），
+不与全局实例或其它实例共享 HOME；--home 可指定自定义路径（不能与其它实例的 HOME 相同）。
+--profile 省略时自动生成同一 DSH_HOME 下唯一的 Profile；显式指定时不能与同 HOME 的其它实例重复。
+--mcp off（默认）| read_only | write：read_only / write 会在创建或更新后自动注册 MCP，
+无需再次确认；write 让该 Profile 的 Agent 可创建/启停/删除实例、打开浏览器并修改设置。
+全局实例的 MCP 固定为 write 并自动注册，不能设为 off / read_only（返回 4）；
+被解除注册后下次启动仍自动恢复 write。全局实例可管理所有非全局实例，非全局实例仍只能管理
+自己 parent_id 链上的后代。
+自定义 DSH_HOME 必须已存在且已由 DSH 初始化（含 profiles 目录），否则不会写入配置。
 --ttl 支持 s/m/h（如 30m），不支持 ms。嵌套最多三层（A→B→C，全局实例不算）。
 
 退出码：0 成功 / 2 用法错 / 3 找不到实例 / 4 校验或冲突 /
         5 启动器未运行 / 6 超时
 
 示例：
-  cmd /c "`"$env:DSH_LAUNCH_CONSOLE_BIN`" instance create --name verify --dsh-version "" --ephemeral --json"
+  cmd /c "`"$env:DSH_LAUNCH_CONSOLE_BIN`" instance create --name verify --dsh-version none --ephemeral --json"
+  cmd /c "`"$env:DSH_LAUNCH_CONSOLE_BIN`" instance install verify --dsh-version 0.3.0-rc.4 --timeout 10m --json"
   cmd /c "`"$env:DSH_LAUNCH_CONSOLE_BIN`" instance start verify --no-browser --json"
   cmd /c "`"$env:DSH_LAUNCH_CONSOLE_BIN`" instance list --tree"
   cmd /c "`"$env:DSH_LAUNCH_CONSOLE_BIN`" instance delete verify --force --json"
@@ -1806,6 +2475,13 @@ mod tests {
         save_count: usize,
         verified: Vec<String>,
         fail_save: bool,
+        profile_ensured: std::cell::Cell<usize>,
+        install_calls: usize,
+        fail_install: bool,
+        install_timeout: bool,
+        start_calls: usize,
+        stop_calls: usize,
+        open_calls: usize,
     }
 
     impl TestBackend {
@@ -1820,11 +2496,44 @@ mod tests {
                 save_count: 0,
                 verified: Vec::new(),
                 fail_save: false,
+                profile_ensured: std::cell::Cell::new(0),
+                install_calls: 0,
+                fail_install: false,
+                install_timeout: false,
+                start_calls: 0,
+                stop_calls: 0,
+                open_calls: 0,
             }
         }
     }
 
-    impl Backend for TestBackend {
+impl Backend for TestBackend {
+    fn ensure_profile_on_create(&self, _cfg: &InstanceConfig) -> Result<(), CtlError> {
+        self.profile_ensured.set(self.profile_ensured.get() + 1);
+        Ok(())
+    }
+    fn install_dsh(
+        &mut self,
+        _cfg: &InstanceConfig,
+        _version: &str,
+        _timeout_secs: u64,
+    ) -> Result<InstallOutcome, CtlError> {
+        self.install_calls += 1;
+        if self.install_timeout {
+            return Err(CtlError::new(EXIT_TIMEOUT, "fake install timeout"));
+        }
+        if self.fail_install {
+            return Err(CtlError::conflict("fake install failure"));
+        }
+        Ok(InstallOutcome { already_installed: false })
+    }
+    /// 单元测试后端绝不触达真实集成后端（不读写真实 Profile / app data / ~/.dsh）。
+    fn mcp_apply(
+        &mut self,
+        _cfg: &InstanceConfig,
+    ) -> Result<Option<crate::integration::RegistrationResult>, CtlError> {
+        Ok(None)
+    }
         fn settings(&self) -> &Settings {
             &self.settings
         }
@@ -1857,14 +2566,17 @@ mod tests {
                 .unwrap_or_default()
         }
         fn start(&mut self, id: &str, _no_browser: bool) -> Result<(), CtlError> {
+            self.start_calls += 1;
             self.running.push(id.to_string());
             Ok(())
         }
         fn stop(&mut self, id: &str) -> Result<(), CtlError> {
+            self.stop_calls += 1;
             self.running.retain(|r| r != id);
             Ok(())
         }
         fn open(&mut self, _id: &str) -> Result<(), CtlError> {
+            self.open_calls += 1;
             Ok(())
         }
         fn remove_instance(&mut self, id: &str, keep: bool) -> Result<(), CtlError> {
@@ -1900,11 +2612,13 @@ mod tests {
             port: None,
             profile: None,
             version: None,
+            install: None,
             home: None,
             own_home: None,
             parent: None,
             ephemeral: false,
             ttl_secs: None,
+            mcp: None,
         }
     }
 
@@ -2022,11 +2736,13 @@ mod tests {
             port: None,
             profile: None,
             version: None,
+            install: None,
             home: None,
             own_home: None,
             parent: Some(a.clone()),
             ephemeral: false,
             ttl_secs: None,
+            mcp: None,
         };
         let b_id = execute(c, &mut b, None).unwrap()["id"].as_str().unwrap().to_string();
         let c2 = Command::Create {
@@ -2034,11 +2750,13 @@ mod tests {
             port: None,
             profile: None,
             version: None,
+            install: None,
             home: None,
             own_home: None,
             parent: Some(b_id.clone()),
             ephemeral: false,
             ttl_secs: None,
+            mcp: None,
         };
         // 深度 0,1,2 还能建；再往下（深度 3）超 MAX_DEPTH
         let c_id = execute(c2, &mut b, None).unwrap()["id"].as_str().unwrap().to_string();
@@ -2047,11 +2765,13 @@ mod tests {
             port: None,
             profile: None,
             version: None,
+            install: None,
             home: None,
             own_home: None,
             parent: Some(c_id),
             ephemeral: false,
             ttl_secs: None,
+            mcp: None,
         };
         let e = execute(c3, &mut b, None).unwrap_err();
         assert_eq!(e.code, EXIT_CONFLICT);
@@ -2070,6 +2790,7 @@ mod tests {
                 version: None,
                 home: None,
                 own_home: None,
+                mcp: None,
             },
         ] {
             let e = execute(cmd, &mut b, None).unwrap_err();
@@ -2080,7 +2801,7 @@ mod tests {
     #[test]
     fn delete_requires_force_and_permission() {
         let mut b = TestBackend::new();
-        let v = execute(create_cmd("a"), &mut b, Some("inst1")).unwrap();
+        let v = execute(create_cmd("a"), &mut b, None).unwrap();
         let id = v["id"].as_str().unwrap().to_string();
         // 运行中删除要 --force
         b.running.push(id.clone());
@@ -2171,11 +2892,13 @@ mod tests {
             port: None,
             profile: None,
             version: None,
+            install: None,
             home: None,
             own_home: None,
             parent: Some(pid.clone()),
             ephemeral: false,
             ttl_secs: None,
+            mcp: None,
         };
         let cid = execute(child, &mut b, Some(&pid)).unwrap()["id"]
             .as_str()
@@ -2225,11 +2948,13 @@ mod tests {
             port: None,
             profile: None,
             version: None,
+            install: None,
             home: None,
             own_home: None,
             parent: Some(pid.clone()),
             ephemeral: false,
             ttl_secs: None,
+            mcp: None,
         };
         let cid = execute(child, &mut b, Some(&pid)).unwrap()["id"]
             .as_str()
@@ -2245,6 +2970,7 @@ mod tests {
                 version: None,
                 home: None,
                 own_home: None,
+                mcp: None,
             },
             &mut b,
             Some(&cid),
@@ -2261,6 +2987,7 @@ mod tests {
                 version: None,
                 home: None,
                 own_home: None,
+                mcp: None,
             },
             &mut b,
             Some("inst999"),
@@ -2277,6 +3004,7 @@ mod tests {
                 version: None,
                 home: None,
                 own_home: None,
+                mcp: None,
             },
             &mut b,
             Some(&pid),
@@ -2315,6 +3043,7 @@ mod tests {
                 version: None,
                 home: None,
                 own_home: None,
+                mcp: None,
             },
             &mut b,
             None,
@@ -2324,5 +3053,964 @@ mod tests {
         assert_eq!(b.settings.profile, "tui");
         assert_eq!(b.settings.instances[0].port, 3999);
         assert_eq!(b.settings.instances[0].profile, "tui");
+    }
+
+    fn create_with_install(name: &str, install: Option<settings::DshInstallState>) -> Command {
+        Command::Create {
+            name: name.into(),
+            port: None,
+            profile: None,
+            version: None,
+            install,
+            home: None,
+            own_home: None,
+            parent: None,
+            ephemeral: false,
+            ttl_secs: None,
+            mcp: None,
+        }
+    }
+
+    #[test]
+    fn cli_parse_install_and_create_three_state_syntax() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let inv = parse_invocation(&args(&[
+            "instance",
+            "install",
+            "verify",
+            "--dsh-version",
+            "0.3.0-rc.4",
+            "--timeout",
+            "10m",
+        ]))
+        .unwrap();
+        match inv.command {
+            Command::Install { target, version, timeout_secs } => {
+                assert_eq!(target, "verify");
+                assert_eq!(version, "0.3.0-rc.4");
+                assert_eq!(timeout_secs, 600);
+            }
+            _ => panic!("expected install"),
+        }
+        assert_eq!(inv.timeout_secs, 600);
+        // 默认超时为 600s。
+        let inv = parse_invocation(&args(&["instance", "install", "verify", "--dsh-version", "1.2.3"]))
+            .unwrap();
+        match inv.command {
+            Command::Install { timeout_secs, .. } => {
+                assert_eq!(timeout_secs, crate::dsh::DEFAULT_INSTALL_TIMEOUT_SECS)
+            }
+            _ => panic!("expected install"),
+        }
+        // 安装工具必须给具体非空版本号，不接受 none/global/空串。
+        for v in ["", "none", "NONE", "global", " global "] {
+            let e = parse_invocation(&args(&[
+                "instance",
+                "install",
+                "verify",
+                "--dsh-version",
+                v,
+            ]))
+            .unwrap_err();
+            assert_eq!(e.code, EXIT_USAGE, "value {:?}", v);
+        }
+        let e = parse_invocation(&args(&["instance", "install", "verify"])).unwrap_err();
+        assert_eq!(e.code, EXIT_USAGE);
+
+        // create: 省略 = 旧默认；none = 明确不安装；空串/global = 全局；具体版本 = Managed。
+        let c = parse_invocation(&args(&["instance", "create", "--name", "a"])).unwrap();
+        match c.command {
+            Command::Create { version, install, .. } => {
+                assert_eq!(version, None);
+                assert_eq!(install, None);
+            }
+            _ => panic!("expected create"),
+        }
+        let c = parse_invocation(&args(&[
+            "instance", "create", "--name", "a", "--dsh-version", "none",
+        ]))
+        .unwrap();
+        match c.command {
+            Command::Create { version, install, .. } => {
+                assert_eq!(version, None);
+                assert_eq!(install, Some(settings::DshInstallState::None));
+            }
+            _ => panic!("expected create"),
+        }
+        let c = parse_invocation(&args(&[
+            "instance", "create", "--name", "a", "--dsh-version", "",
+        ]))
+        .unwrap();
+        match c.command {
+            Command::Create { version, install, .. } => {
+                assert_eq!(version.as_deref(), Some(""));
+                assert_eq!(install, Some(settings::DshInstallState::Global));
+            }
+            _ => panic!("expected create"),
+        }
+        let c = parse_invocation(&args(&[
+            "instance", "create", "--name", "a", "--dsh-version", "0.3.0-rc.4",
+        ]))
+        .unwrap();
+        match c.command {
+            Command::Create { version, install, .. } => {
+                assert_eq!(version.as_deref(), Some("0.3.0-rc.4"));
+                assert_eq!(
+                    install,
+                    Some(settings::DshInstallState::Managed { version: "0.3.0-rc.4".into() })
+                );
+            }
+            _ => panic!("expected create"),
+        }
+    }
+
+    #[test]
+    fn create_explicit_none_is_uninstalled_and_skips_profile_initialization() {
+        let _lang = crate::i18n::test_language(crate::i18n::Lang::Zh);
+        let mut b = TestBackend::new();
+        let data = execute(
+            create_with_install("none-child", Some(settings::DshInstallState::None)),
+            &mut b,
+            None,
+        )
+        .unwrap();
+        assert_eq!(data["version"], Value::Null);
+        assert_eq!(data["dsh_install"]["source"], "none");
+        assert_eq!(data["dsh_installed"], false);
+        let cfg = b.settings.find_instance(data["id"].as_str().unwrap()).unwrap();
+        assert_eq!(cfg.install_state(), settings::DshInstallState::None);
+        assert_eq!(b.profile_ensured.get(), 0, "明确不安装的创建不初始化 Profile/DSH");
+        assert_eq!(b.install_calls, 0);
+        // 三态启动前置校验：未安装返回业务码 4 且提示未安装（无任何全局回落）。
+        let err = start_precondition_error(cfg).expect("none must not be startable");
+        assert_eq!(err.code, EXIT_CONFLICT);
+        assert!(err.message.contains("未安装"), "{}", err.message);
+
+        // 旧 CLI 默认（install=None）仍执行原有 Profile 初始化尝试，不破坏旧行为。
+        let before = b.profile_ensured.get();
+        let data2 = execute(create_with_install("legacy-child", None), &mut b, None).unwrap();
+        assert_ne!(data2["dsh_install"]["source"], "none");
+        assert!(b.profile_ensured.get() > before);
+    }
+
+    #[test]
+    fn install_authorization_and_rollback_retry_semantics() {
+        let mut b = TestBackend::new();
+        let parent = execute(create_cmd("parent"), &mut b, None).unwrap();
+        let pid = parent["id"].as_str().unwrap().to_string();
+        let mut child_cmd = create_cmd("child");
+        if let Command::Create { parent, .. } = &mut child_cmd {
+            *parent = Some(pid.clone());
+        }
+        let child = execute(child_cmd, &mut b, Some(&pid)).unwrap();
+        let cid = child["id"].as_str().unwrap().to_string();
+        let other = execute(create_cmd("other"), &mut b, None).unwrap();
+        let oid = other["id"].as_str().unwrap().to_string();
+
+        let install = |target: &str| Command::Install {
+            target: target.into(),
+            version: "0.3.0-rc.4".into(),
+            timeout_secs: 60,
+        };
+        // 无效 caller / 自己 / 祖先 / 无关实例都拒绝（4）；目标不存在返回 3；全局实例拒绝。
+        for (target, caller) in [
+            (cid.as_str(), Some("inst999")),
+            (pid.as_str(), Some(pid.as_str())),
+            (pid.as_str(), Some(cid.as_str())),
+            (cid.as_str(), Some(oid.as_str())),
+        ] {
+            let e = execute(install(target), &mut b, caller).unwrap_err();
+            assert_eq!(e.code, EXIT_CONFLICT, "target {} caller {:?}: {}", target, caller, e.message);
+        }
+        let e = execute(install("no-such-target"), &mut b, None).unwrap_err();
+        assert_eq!(e.code, EXIT_NOT_FOUND);
+        let e = execute(install("global"), &mut b, None).unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT);
+        let e = execute(
+            Command::Install { target: cid.clone(), version: "latest".into(), timeout_secs: 60 },
+            &mut b,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT, "install 只接受具体版本号");
+        assert_eq!(b.install_calls, 0, "无效版本不应调用安装后端");
+
+        // 失败：配置不改、不保存，随后可重试。
+        let before_state = b.settings.find_instance(&cid).unwrap().install_state();
+        b.fail_install = true;
+        let saves_before = b.save_count;
+        let e = execute(install(&cid), &mut b, Some(&pid)).unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT);
+        assert_eq!(b.install_calls, 1);
+        assert_eq!(b.save_count, saves_before, "失败不能保存配置");
+        assert_eq!(b.settings.find_instance(&cid).unwrap().install_state(), before_state);
+        // 超时映射业务码 6，状态仍不变。
+        b.fail_install = false;
+        b.install_timeout = true;
+        let e = execute(install(&cid), &mut b, Some(&pid)).unwrap_err();
+        assert_eq!(e.code, EXIT_TIMEOUT);
+        assert_eq!(b.settings.find_instance(&cid).unwrap().install_state(), before_state);
+        b.install_timeout = false;
+
+        // 重试成功：选定 managed，返回安装结果 + 实例状态；save 发生。
+        let data = execute(install(&cid), &mut b, Some(&pid)).unwrap();
+        assert_eq!(data["dsh_install"]["source"], "managed");
+        assert_eq!(data["dsh_install"]["version"], "0.3.0-rc.4");
+        assert_eq!(data["version"], "0.3.0-rc.4");
+        assert_eq!(data["install_result"]["ok"], true);
+        assert_eq!(data["install_result"]["version"], "0.3.0-rc.4");
+        assert_eq!(data["install_result"]["changed"], true);
+        assert_eq!(b.settings.find_instance(&cid).unwrap().install_state(), settings::DshInstallState::Managed { version: "0.3.0-rc.4".into() });
+        assert!(b.save_count > saves_before);
+    }
+
+    #[test]
+    fn install_and_start_messages_follow_selected_language() {
+        let _lang = crate::i18n::test_language(crate::i18n::Lang::En);
+        let mut b = TestBackend::new();
+        let data = execute(
+            create_with_install("en-child", Some(settings::DshInstallState::None)),
+            &mut b,
+            None,
+        )
+        .unwrap();
+        let id = data["id"].as_str().unwrap().to_string();
+        let cfg = b.settings.find_instance(&id).unwrap().clone();
+        let start_err = start_precondition_error(&cfg).expect("none must not be startable");
+        assert_eq!(start_err.code, EXIT_CONFLICT);
+        assert!(start_err.message.contains("DSH is not installed"), "{}", start_err.message);
+        assert!(!start_err.message.contains("未安装"), "{}", start_err.message);
+
+        let data = execute(
+            Command::Install { target: id.clone(), version: "0.3.0-rc.4".into(), timeout_secs: 60 },
+            &mut b,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            data["install_result"]["message"].as_str().unwrap(),
+            "DSH 0.3.0-rc.4 was installed for this instance and selected."
+        );
+        let e = execute(
+            Command::Install { target: id, version: "latest".into(), timeout_secs: 60 },
+            &mut b,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT);
+        assert!(e.message.contains("Version must be a concrete version"), "{}", e.message);
+        assert!(!e.message.contains("版本号必须"), "{}", e.message);
+    }
+
+    fn create_none_with_parent(name: &str, parent: Option<String>) -> Command {
+        let mut cmd = create_with_install(name, Some(settings::DshInstallState::None));
+        if let Command::Create { parent: slot, .. } = &mut cmd {
+            *slot = parent;
+        }
+        cmd
+    }
+
+    fn update_name(target: &str, name: &str, mcp: Option<settings::McpMode>) -> Command {
+        Command::Update {
+            target: target.into(),
+            name: Some(name.into()),
+            port: None,
+            profile: None,
+            version: None,
+            home: None,
+            own_home: None,
+            mcp,
+        }
+    }
+
+    fn start_cmd(target: &str) -> Command {
+        Command::Start {
+            target: target.into(),
+            no_wait: false,
+            no_browser: true,
+            timeout_secs: Some(60),
+        }
+    }
+
+    fn stop_cmd(target: &str) -> Command {
+        Command::Stop { target: target.into(), no_wait: false }
+    }
+
+    fn open_cmd(target: &str) -> Command {
+        Command::Open { target: target.into() }
+    }
+
+    #[test]
+    fn global_mcp_update_is_fixed_write() {
+        let _lang = crate::i18n::test_language(crate::i18n::Lang::Zh);
+        let mut b = TestBackend::new();
+        assert_eq!(b.settings.instances[0].mcp_mode(), settings::McpMode::Write);
+        let saves_before = b.save_count;
+        for mode in [settings::McpMode::Off, settings::McpMode::ReadOnly] {
+            let e = execute(
+                Command::Update {
+                    target: "global".into(),
+                    name: None,
+                    port: None,
+                    profile: None,
+                    version: None,
+                    home: None,
+                    own_home: None,
+                    mcp: Some(mode),
+                },
+                &mut b,
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(e.code, EXIT_CONFLICT, "{}", e.message);
+            assert!(e.message.contains("固定为允许写入"), "{}", e.message);
+            assert_eq!(b.save_count, saves_before, "拒绝不能落盘");
+            assert_eq!(b.settings.instances[0].mcp_mode(), settings::McpMode::Write);
+        }
+
+        // --mcp write 允许；即便未显式传 mcp，全局实例落盘/内存也保持 Write。
+        let data = execute(update_name("global", "x", Some(settings::McpMode::Write)), &mut b, None)
+            .unwrap_err();
+        assert_eq!(data.code, EXIT_CONFLICT, "名字是全局固定字段，不能改名");
+        let data = execute(
+            Command::Update {
+                target: "global".into(),
+                name: None,
+                port: None,
+                profile: None,
+                version: None,
+                home: None,
+                own_home: None,
+                mcp: Some(settings::McpMode::Write),
+            },
+            &mut b,
+            None,
+        )
+        .unwrap();
+        assert_eq!(data["mcp"], "write");
+        assert_eq!(b.settings.instances[0].mcp, Some(settings::McpMode::Write));
+
+        // caller=global 对 global 自己一律拒绝（即使只写 mcp=write）。
+        let e = execute(
+            Command::Update {
+                target: "global".into(),
+                name: None,
+                port: None,
+                profile: None,
+                version: None,
+                home: None,
+                own_home: None,
+                mcp: Some(settings::McpMode::Write),
+            },
+            &mut b,
+            Some("global"),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT, "{}", e.message);
+        assert!(e.message.contains("不能对自己"), "{}", e.message);
+
+        b.settings.instances[0].mcp = Some(settings::McpMode::Off);
+        let data = execute(
+            Command::Update {
+                target: "global".into(),
+                name: None,
+                port: Some(3999),
+                profile: None,
+                version: None,
+                home: None,
+                own_home: None,
+                mcp: None,
+            },
+            &mut b,
+            None,
+        )
+        .unwrap();
+        assert_eq!(data["mcp"], "write");
+        assert_eq!(b.settings.instances[0].mcp, Some(settings::McpMode::Write));
+        assert_eq!(b.settings.url, "http://127.0.0.1:3999");
+    }
+
+    #[test]
+    fn global_caller_manages_any_non_global_but_never_global_self() {
+        let _lang = crate::i18n::test_language(crate::i18n::Lang::Zh);
+        let mut b = TestBackend::new();
+        let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+        let orphan = id(&execute(create_none_with_parent("orphan", None), &mut b, None).unwrap());
+        let orphan_child = id(
+            &execute(
+                create_none_with_parent("orphan-child", Some(orphan.clone())),
+                &mut b,
+                None,
+            )
+            .unwrap(),
+        );
+        let global_child_data =
+            execute(create_none_with_parent("global-child", None), &mut b, Some("global")).unwrap();
+        assert_eq!(
+            global_child_data["parent_id"], "global",
+            "caller=global 未显式给 parent 时应记为全局实例的子实例"
+        );
+        let global_child = id(&global_child_data);
+        assert_eq!(b.settings.depth_of(&global_child), 1, "全局实例作为父节点占一层");
+        let global_grand = id(
+            &execute(
+                create_none_with_parent("global-grand", Some(global_child.clone())),
+                &mut b,
+                None,
+            )
+            .unwrap(),
+        );
+        assert_eq!(b.settings.depth_of(&global_grand), 2);
+        let too_deep =
+            execute(create_none_with_parent("too-deep", Some(global_grand.clone())), &mut b, None)
+                .unwrap_err();
+        assert_eq!(too_deep.code, EXIT_CONFLICT, "全局→A→B 后不能再建 C");
+
+        // 非全局 caller 仍只能操作 parent_id 链上的后代；拒绝自身、祖先、全局、无关实例。
+        let e = execute(update_name(&global_child, "hack-self", None), &mut b, Some(&global_child))
+            .unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT);
+        let e = execute(update_name("global", "hack-global", None), &mut b, Some(&global_child))
+            .unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT);
+        let e = execute(update_name(&orphan, "hack-unrelated", None), &mut b, Some(&global_child))
+            .unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT);
+        let descendant_update = execute(
+            update_name(&global_grand, "grand-renamed", None),
+            &mut b,
+            Some(&global_child),
+        )
+        .unwrap();
+        assert_eq!(descendant_update["name"], "grand-renamed");
+
+        // caller=global 可 update 任意非全局实例（包括 parent_id=None 的根实例）。
+        let data = execute(update_name(&orphan, "orphan-renamed", None), &mut b, Some("global"))
+            .unwrap();
+        assert_eq!(data["name"], "orphan-renamed");
+        let data = execute(
+            update_name(&orphan_child, "nested-renamed", None),
+            &mut b,
+            Some("global"),
+        )
+        .unwrap();
+        assert_eq!(data["name"], "nested-renamed");
+
+        // 全局调用者可 install 任意非全局实例，但不能 install 全局实例自身。
+        let install_before = b.install_calls;
+        let data = execute(
+            Command::Install {
+                target: orphan.clone(),
+                version: "0.3.0-rc.4".into(),
+                timeout_secs: 60,
+            },
+            &mut b,
+            Some("global"),
+        )
+        .unwrap();
+        assert_eq!(data["dsh_install"]["source"], "managed");
+        assert_eq!(b.install_calls, install_before + 1);
+        let e = execute(
+            Command::Install {
+                target: "global".into(),
+                version: "0.3.0-rc.4".into(),
+                timeout_secs: 60,
+            },
+            &mut b,
+            Some("global"),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT);
+        assert_eq!(b.install_calls, install_before + 1, "global 被拒时不能调用安装");
+
+        // 全局调用者能执行 start/stop/open/wait 与只读 / 设置命令。
+        let started = execute(
+            Command::Start {
+                target: global_child.clone(),
+                no_wait: false,
+                no_browser: true,
+                timeout_secs: Some(60),
+            },
+            &mut b,
+            Some("global"),
+        )
+        .unwrap();
+        assert_eq!(started["running"], true);
+        let waited = execute(
+            Command::Wait { target: global_child.clone(), state: "running".into() },
+            &mut b,
+            Some("global"),
+        )
+        .unwrap();
+        assert_eq!(waited["wanted"], "running");
+        let stopped = execute(
+            Command::Stop { target: global_child.clone(), no_wait: false },
+            &mut b,
+            Some("global"),
+        )
+        .unwrap();
+        assert_eq!(stopped["running"], false);
+        execute(Command::Open { target: global_child.clone() }, &mut b, Some("global")).unwrap();
+        execute(Command::Status, &mut b, Some("global")).unwrap();
+        execute(Command::List { tree: true }, &mut b, Some("global")).unwrap();
+        let shown = execute(Command::Show { target: global_child.clone() }, &mut b, Some("global"))
+            .unwrap();
+        assert_eq!(shown["id"], global_child.as_str());
+        execute(Command::SettingsGet, &mut b, Some("global")).unwrap();
+        execute(
+            Command::SettingsSet { key: "theme".into(), value: "dark".into() },
+            &mut b,
+            Some("global"),
+        )
+        .unwrap();
+        assert_eq!(b.settings.theme, settings::ThemeMode::Dark);
+
+        // delete：全局调用者可任意非全局，但仍必须遵守 recursive / 运行中 force 保护。
+        b.running.push(orphan_child.clone());
+        let e = execute(
+            Command::Delete {
+                target: orphan.clone(),
+                force: true,
+                recursive: false,
+                keep_data: false,
+            },
+            &mut b,
+            Some("global"),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT, "有子实例必须 recursive");
+        let e = execute(
+            Command::Delete {
+                target: orphan.clone(),
+                force: false,
+                recursive: true,
+                keep_data: false,
+            },
+            &mut b,
+            Some("global"),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT, "运行中的后代需要 force");
+        let deleted = execute(
+            Command::Delete {
+                target: orphan.clone(),
+                force: true,
+                recursive: true,
+                keep_data: false,
+            },
+            &mut b,
+            Some("global"),
+        )
+        .unwrap();
+        let deleted_ids: Vec<&str> = deleted["deleted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(deleted_ids.contains(&orphan.as_str()));
+        assert!(deleted_ids.contains(&orphan_child.as_str()));
+
+        // 全局实例自身：caller=global 的 update/delete 仍被拒绝（固定字段也受保护）。
+        let e = execute(update_name("global", "still-global", None), &mut b, Some("global"))
+            .unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT);
+        let e = execute(
+            Command::Delete {
+                target: "global".into(),
+                force: true,
+                recursive: true,
+                keep_data: false,
+            },
+            &mut b,
+            Some("global"),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT);
+        let e = execute(update_name("global", "fixed-name", None), &mut b, None).unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT, "全局固定字段仍受保护");
+    }
+
+    #[test]
+    fn invalid_caller_is_rejected_for_all_write_commands() {
+        let _lang = crate::i18n::test_language(crate::i18n::Lang::Zh);
+        let mut b = TestBackend::new();
+        let child = execute(create_none_with_parent("child", None), &mut b, None).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let saves_before = b.save_count;
+        let install_before = b.install_calls;
+        let commands = vec![
+            create_none_with_parent("nope", None),
+            update_name(&child, "nope", None),
+            Command::Delete {
+                target: child.clone(),
+                force: true,
+                recursive: true,
+                keep_data: false,
+            },
+            Command::Install {
+                target: child.clone(),
+                version: "0.3.0-rc.4".into(),
+                timeout_secs: 60,
+            },
+            Command::Start {
+                target: child.clone(),
+                no_wait: false,
+                no_browser: true,
+                timeout_secs: Some(60),
+            },
+            Command::Stop { target: child.clone(), no_wait: false },
+            Command::Open { target: child.clone() },
+            Command::SettingsSet { key: "theme".into(), value: "dark".into() },
+        ];
+        for cmd in commands {
+            let label = format!("{cmd:?}");
+            let e = execute(cmd, &mut b, Some("inst999")).unwrap_err();
+            assert_eq!(e.code, EXIT_CONFLICT, "{label}: {}", e.message);
+            assert!(e.message.contains("调用者实例不存在"), "{label}: {}", e.message);
+        }
+        assert_eq!(b.save_count, saves_before);
+        assert_eq!(b.install_calls, install_before);
+        assert!(b.running.is_empty());
+        assert!(b.settings.find_instance(&child).is_some());
+        assert_eq!(b.settings.theme, settings::ThemeMode::Light);
+
+        // 只读命令仍可用（与 MCP 只读工具始终可用一致）。
+        execute(Command::Status, &mut b, Some("inst999")).unwrap();
+        execute(Command::List { tree: false }, &mut b, Some("inst999")).unwrap();
+        execute(Command::Show { target: child.clone() }, &mut b, Some("inst999")).unwrap();
+        execute(Command::Wait { target: child, state: "stopped".into() }, &mut b, Some("inst999"))
+            .unwrap();
+        execute(Command::SettingsGet, &mut b, Some("inst999")).unwrap();
+    }
+
+    #[test]
+    fn runtime_write_commands_enforce_descendant_scope() {
+        let _lang = crate::i18n::test_language(crate::i18n::Lang::Zh);
+        let mut b = TestBackend::new();
+        let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+        let root = id(&execute(create_none_with_parent("rt-root", None), &mut b, None).unwrap());
+        let root_child = id(
+            &execute(
+                create_none_with_parent("rt-root-child", Some(root.clone())),
+                &mut b,
+                None,
+            )
+            .unwrap(),
+        );
+        let root_grand = id(
+            &execute(
+                create_none_with_parent("rt-root-grand", Some(root_child.clone())),
+                &mut b,
+                None,
+            )
+            .unwrap(),
+        );
+        let other = id(&execute(create_none_with_parent("rt-other", None), &mut b, None).unwrap());
+        let g_child = id(
+            &execute(
+                create_none_with_parent("rt-global-child", None),
+                &mut b,
+                Some("global"),
+            )
+            .unwrap(),
+        );
+
+        // caller=global 可 start/stop/open 任意非全局实例：顶层 parent=None、多层后代、
+        // parent_id=global 的子实例都允许。
+        for target in [&other, &root_grand, &g_child] {
+            let started = execute(start_cmd(target), &mut b, Some("global")).unwrap();
+            assert_eq!(started["running"], true, "global caller start {target}");
+            assert!(b.running.iter().any(|r| r == target));
+            let stopped = execute(stop_cmd(target), &mut b, Some("global")).unwrap();
+            assert_eq!(stopped["running"], false, "global caller stop {target}");
+            assert!(!b.running.iter().any(|r| r == target));
+            execute(open_cmd(target), &mut b, Some("global")).unwrap();
+        }
+        assert_eq!((b.start_calls, b.stop_calls, b.open_calls), (3, 3, 3));
+        assert!(b.running.is_empty());
+
+        // caller=global 不能 start/stop/open 全局实例自身（自身保护）。
+        let before = (b.start_calls, b.stop_calls, b.open_calls);
+        for cmd in [start_cmd("global"), stop_cmd("global"), open_cmd("global")] {
+            let e = execute(cmd, &mut b, Some("global")).unwrap_err();
+            assert_eq!(e.code, EXIT_CONFLICT, "{}", e.message);
+            assert!(e.message.contains("不能对自己"), "{}", e.message);
+        }
+        assert_eq!((b.start_calls, b.stop_calls, b.open_calls), before);
+
+        // 非全局 caller：自身、祖先、无关实例、global 一律拒 4；即使目标已经在运行也不能绕过。
+        b.running.push(other.clone());
+        let before = (b.start_calls, b.stop_calls, b.open_calls);
+        let running_before = b.running.clone();
+        for target in [
+            root_child.as_str(),
+            root.as_str(),
+            root_grand.as_str(),
+            other.as_str(),
+            g_child.as_str(),
+            "global",
+        ] {
+            for cmd in [start_cmd(target), stop_cmd(target), open_cmd(target)] {
+                let e = execute(cmd, &mut b, Some(&root_grand)).unwrap_err();
+                assert_eq!(e.code, EXIT_CONFLICT, "target={target}: {}", e.message);
+            }
+        }
+        assert_eq!(
+            (b.start_calls, b.stop_calls, b.open_calls),
+            before,
+            "被拒的 start/stop/open 不得产生调用或状态变化"
+        );
+        assert_eq!(b.running, running_before, "被拒的 stop 不得改变运行状态");
+        b.running.clear();
+
+        // 合法后代允许：直接父实例、祖先链上层都可操作自己的后代。
+        let started = execute(start_cmd(&root_grand), &mut b, Some(&root_child)).unwrap();
+        assert_eq!(started["running"], true);
+        let stopped = execute(stop_cmd(&root_grand), &mut b, Some(&root_child)).unwrap();
+        assert_eq!(stopped["running"], false);
+        execute(open_cmd(&root_grand), &mut b, Some(&root_child)).unwrap();
+        execute(open_cmd(&root_grand), &mut b, Some(&root)).unwrap();
+
+        // 无 caller 的第三方/人工调用保持用户级操作，允许任意非全局目标。
+        let before = b.start_calls;
+        execute(start_cmd(&other), &mut b, None).unwrap();
+        assert_eq!(b.start_calls, before + 1);
+        execute(stop_cmd(&other), &mut b, None).unwrap();
+        execute(open_cmd(&other), &mut b, None).unwrap();
+
+        // wait/只读观察不受后代范围限制：无关 caller 可观察 global/其它实例。
+        for target in [root.as_str(), other.as_str(), g_child.as_str(), "global"] {
+            let v = execute(
+                Command::Wait { target: target.into(), state: "stopped".into() },
+                &mut b,
+                Some(&root_grand),
+            )
+            .unwrap();
+            assert_eq!(v["wanted"], "stopped", "wait must stay read-only for {target}");
+        }
+    }
+
+    #[test]
+    fn runtime_start_preserves_running_quota() {
+        let _lang = crate::i18n::test_language(crate::i18n::Lang::Zh);
+        let mut b = TestBackend::new();
+        let root = execute(create_none_with_parent("quota-root", None), &mut b, None)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        b.running = vec!["slot1".into(), "slot2".into(), "slot3".into(), "slot4".into()];
+        let starts_before = b.start_calls;
+        let e = execute(start_cmd(&root), &mut b, Some("global")).unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT, "{}", e.message);
+        assert!(e.message.contains("上限"), "{}", e.message);
+        assert_eq!(b.start_calls, starts_before, "超过同时运行配额不得调用后端 start");
+        assert_eq!(b.running.len(), settings::MAX_RUNNING);
+
+        b.running.clear();
+        let started = execute(start_cmd(&root), &mut b, Some("global")).unwrap();
+        assert_eq!(started["running"], true);
+        assert_eq!(b.start_calls, starts_before + 1);
+    }
+
+    #[test]
+    fn non_global_create_parent_must_stay_in_scope() {
+        let _lang = crate::i18n::test_language(crate::i18n::Lang::Zh);
+        let mut b = TestBackend::new();
+        let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+        let root = id(&execute(create_none_with_parent("cp-root", None), &mut b, None).unwrap());
+        let child = id(
+            &execute(
+                create_none_with_parent("cp-child", Some(root.clone())),
+                &mut b,
+                None,
+            )
+            .unwrap(),
+        );
+        let other = id(&execute(create_none_with_parent("cp-other", None), &mut b, None).unwrap());
+
+        for (label, parent) in [
+            ("ancestor", root.clone()),
+            ("global", "global".to_string()),
+            ("unrelated", other.clone()),
+        ] {
+            let e = execute(
+                create_none_with_parent("cp-forbidden", Some(parent)),
+                &mut b,
+                Some(&child),
+            )
+            .unwrap_err();
+            assert_eq!(e.code, EXIT_CONFLICT, "child caller create under {label}: {}", e.message);
+        }
+        // 非全局 caller 在自身或自己的后代下创建（结果仍是自己的后代）允许。
+        let under_self =
+            execute(create_none_with_parent("cp-under-self", Some(root.clone())), &mut b, Some(&root))
+                .unwrap();
+        assert_eq!(under_self["parent_id"], root.as_str());
+        let under_descendant = execute(
+            create_none_with_parent("cp-under-desc", Some(child.clone())),
+            &mut b,
+            Some(&root),
+        )
+        .unwrap();
+        assert_eq!(under_descendant["parent_id"], child.as_str());
+        // caller=global 可管理任意非全局，允许在任意非全局父实例下创建。
+        let global_under_other = execute(
+            create_none_with_parent("cp-global-under-other", Some(other.clone())),
+            &mut b,
+            Some("global"),
+        )
+        .unwrap();
+        assert_eq!(global_under_other["parent_id"], other.as_str());
+    }
+
+    #[test]
+    fn offline_runtime_commands_authorize_before_not_running() {
+        let _lang = crate::i18n::test_language(crate::i18n::Lang::Zh);
+        let mut b = TestBackend::new();
+        let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+        let root = id(&execute(create_none_with_parent("off-root", None), &mut b, None).unwrap());
+        let child = id(
+            &execute(
+                create_none_with_parent("off-child", Some(root.clone())),
+                &mut b,
+                None,
+            )
+            .unwrap(),
+        );
+        b.settings.save().unwrap();
+        let start = |target: &str| Command::Start {
+            target: target.into(),
+            no_wait: true,
+            no_browser: true,
+            timeout_secs: Some(60),
+        };
+        let stop = |target: &str| Command::Stop { target: target.into(), no_wait: true };
+        let open = |target: &str| Command::Open { target: target.into() };
+
+        // 非全局 caller 操作祖先：离线也先拒绝为业务码 4，而不是落入未安装/未运行。
+        let e = execute_offline(start(&root), Some(child.clone())).unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT, "{}", e.message);
+        assert!(e.message.contains("后代"), "{}", e.message);
+        for cmd in [stop(&root), open(&root)] {
+            let e = execute_offline(cmd, Some(child.clone())).unwrap_err();
+            assert_eq!(e.code, EXIT_CONFLICT, "{}", e.message);
+        }
+        let e = execute_offline(stop(&root), Some("inst999".into())).unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT, "{}", e.message);
+        assert!(e.message.contains("调用者实例不存在"), "{}", e.message);
+        let e = execute_offline(start("global"), Some("global".into())).unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT, "{}", e.message);
+        assert!(e.message.contains("不能对自己"), "{}", e.message);
+
+        // 授权通过后：未安装的 Start 仍返回清晰的未安装业务码 4；已授权 Stop/Open 返回既有离线 5。
+        let e = execute_offline(start(&root), Some("global".into())).unwrap_err();
+        assert_eq!(e.code, EXIT_CONFLICT, "{}", e.message);
+        assert!(e.message.contains("未安装"), "{}", e.message);
+        for cmd in [stop(&root), open(&root)] {
+            let e = execute_offline(cmd, Some("global".into())).unwrap_err();
+            assert_eq!(e.code, EXIT_NOT_RUNNING, "{}", e.message);
+        }
+        for cmd in [stop(&root), open(&root)] {
+            let e = execute_offline(cmd, None).unwrap_err();
+            assert_eq!(e.code, EXIT_NOT_RUNNING, "{}", e.message);
+        }
+        // Wait 是只读观察：即便 caller 与目标无关也不做后代授权，保持既有离线 5。
+        let e = execute_offline(
+            Command::Wait { target: root.clone(), state: "stopped".into() },
+            Some(child),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, EXIT_NOT_RUNNING, "{}", e.message);
+        let _ = std::fs::remove_file(config::settings_file());
+    }
+
+    #[test]
+    fn permission_error_copy_is_natural_in_english_and_clear_in_chinese() {
+        let _lang = crate::i18n::test_language(crate::i18n::Lang::En);
+        let mut b = TestBackend::new();
+        let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+        let root = id(&execute(create_none_with_parent("msg-root", None), &mut b, None).unwrap());
+        let child = id(
+            &execute(
+                create_none_with_parent("msg-child", Some(root.clone())),
+                &mut b,
+                None,
+            )
+            .unwrap(),
+        );
+        let msg = |b: &mut TestBackend, cmd: Command, caller: Option<&str>| {
+            execute(cmd, b, caller).unwrap_err().message
+        };
+
+        assert_eq!(
+            msg(&mut b, update_name(&root, "x", None), Some("inst999")),
+            "Caller instance does not exist (inst999). Cannot perform this action: modifying an instance."
+        );
+        assert_eq!(
+            msg(&mut b, create_none_with_parent("x", None), Some("inst999")),
+            "Caller instance does not exist (inst999). Cannot perform this action: creating an instance."
+        );
+        assert_eq!(
+            msg(&mut b, Command::SettingsSet { key: "theme".into(), value: "dark".into() }, Some("inst999")),
+            "Caller instance does not exist (inst999). Cannot perform this action: changing settings."
+        );
+        assert_eq!(
+            msg(&mut b, update_name("global", "x", None), Some("global")),
+            "Cannot perform this action on the global instance itself: modifying an instance. Operate on a non-global instance instead."
+        );
+        assert_eq!(
+            msg(&mut b, start_cmd(&child), Some(&child)),
+            "Cannot perform this action on yourself: starting an instance. You may only act on descendant instances you created."
+        );
+        assert_eq!(
+            msg(&mut b, stop_cmd(&root), Some(&child)),
+            "Cannot perform this action on ancestors or unrelated instances: stopping an instance. You may only act on descendant instances you created."
+        );
+        assert_eq!(
+            msg(&mut b, open_cmd(&root), Some(&child)),
+            "Cannot perform this action on ancestors or unrelated instances: opening an instance. You may only act on descendant instances you created."
+        );
+        assert_eq!(
+            msg(&mut b, Command::Delete {
+                target: root.clone(),
+                force: true,
+                recursive: true,
+                keep_data: false,
+            }, Some(&child)),
+            "Cannot perform this action on ancestors or unrelated instances: deleting an instance. You may only act on descendant instances you created."
+        );
+        assert_eq!(
+            msg(&mut b, Command::Install {
+                target: root.clone(),
+                version: "0.3.0-rc.4".into(),
+                timeout_secs: 60,
+            }, Some(&child)),
+            "Cannot perform this action on ancestors or unrelated instances: installing a version. You may only act on descendant instances you created."
+        );
+        // settings_set 行为保持不变：有效非全局 caller（在写授权路径下）可修改设置，
+        // 不按后代范围限制（校验仅要求 caller 存在）。
+        let ok = execute(
+            Command::SettingsSet { key: "theme".into(), value: "dark".into() },
+            &mut b,
+            Some(&child),
+        )
+        .unwrap();
+        assert_eq!(ok["value"], "dark");
+        assert_eq!(b.settings.theme, settings::ThemeMode::Dark);
+
+        // 中文模板保持原语义与清晰度。
+        crate::i18n::set(crate::i18n::Lang::Zh);
+        assert_eq!(
+            msg(&mut b, start_cmd(&child), Some(&child)),
+            "不能对自己执行启动操作（只能操作自己创建的后代实例）"
+        );
+        assert_eq!(
+            msg(&mut b, update_name(&root, "x", None), Some("inst999")),
+            "调用者实例不存在（inst999）：不能执行修改操作"
+        );
     }
 }

@@ -10,9 +10,10 @@
 //! real instance through the product CLI, and a workspace-local global DSH
 //! junction. Only the QA run directory is written.
 
+use dsh_launch_console::dsh;
 use dsh_launch_console::integration::{
     self, AuthorizationMode, BlockReason, RegisterOptions, RegistrationCode, RegistrationState,
-    RECORD_FORMAT_VERSION, VERIFIED_DSH_VERSION,
+    RECORD_FORMAT_VERSION,
 };
 use dsh_launch_console::settings::{InstanceConfig, Settings};
 use serde_json::Value;
@@ -169,19 +170,22 @@ fn m5_1_registration_acceptance() {
     assert_eq!(instance.resolved_home(), instance_home);
 
     // 0) Read-only environment precheck and initial state.
+    let actual_dsh_version = dsh::global_version()
+        .expect("read global DSH version")
+        .expect("global DSH package version");
     let env_check = integration::check_environment(&settings, &instance_id);
     assert!(env_check.eligible, "check_environment blocked: {env_check:?}");
     assert_eq!(env_check.block_reason, None);
     assert!(
-        env_check.message.contains(VERIFIED_DSH_VERSION),
-        "env message missing verified DSH version: {}",
+        env_check.message.contains(&actual_dsh_version),
+        "env message missing actual DSH version {actual_dsh_version}: {}",
         env_check.message
     );
     let initial_status = integration::status(&settings, &instance_id);
     assert_eq!(initial_status.state, RegistrationState::NotRegistered, "initial: {initial_status:?}");
     assert!(!record_path.exists(), "fresh run must not have a registration record");
     assert!(!bundle_dir.exists(), "fresh run must not have a managed bundle");
-    pass("0 environment eligible / initial not registered", &format!("instance={instance_id} dsh={VERIFIED_DSH_VERSION}"));
+    pass("0 environment eligible / initial not registered", &format!("instance={instance_id} dsh={actual_dsh_version}"));
 
     // 1) Default read-only registration via the real product library.
     let first = integration::register(&settings, &instance_id, &RegisterOptions::read_only());
@@ -210,7 +214,7 @@ fn m5_1_registration_acceptance() {
     assert_eq!(rec["package_name"].as_str(), Some(package_name.as_str()));
     assert_eq!(rec["server_name"].as_str(), Some(server_name.as_str()));
     assert_eq!(rec["launcher_version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
-    assert_eq!(rec["dsh_version"].as_str(), Some(VERIFIED_DSH_VERSION));
+    assert_eq!(rec["dsh_version"].as_str(), Some(actual_dsh_version.as_str()));
     assert_eq!(rec["transport"].as_str(), Some("stdio"));
     assert_eq!(rec["authorization_mode"].as_str(), Some("read_only"));
     assert_eq!(rec["auto_maintenance"].as_bool(), Some(false));
@@ -264,7 +268,7 @@ fn m5_1_registration_acceptance() {
     let registered_status = integration::status(&settings, &instance_id);
     assert_eq!(registered_status.registration_id.as_deref(), Some(registration_id.as_str()));
     assert_eq!(registered_status.launcher_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
-    assert_eq!(registered_status.dsh_version.as_deref(), Some(VERIFIED_DSH_VERSION));
+    assert_eq!(registered_status.dsh_version.as_deref(), Some(actual_dsh_version.as_str()));
     pass("4 status registered", &format!("state={:?}", registered_status.state));
 
     // 2) Idempotent read-only register: no changes.
@@ -415,7 +419,8 @@ fn m5_1_registration_acceptance() {
     assert_eq!(final_status.registration_id.as_deref(), Some(final_registration_id.as_str()));
     pass("11 final read-only registration via spawn_register", &format!("registration_id={final_registration_id}"));
 
-    // 8) Global, shared, custom-home and non-web profile must all be refused
+    // 8) 0.5.1 rules: global instance and non-web profiles are allowed; legacy shared
+    // environments (shared HOME/profile) and uninitialized custom homes are refused
     // without creating integration artifacts or touching the target home.
     let mut blocked_settings = settings.clone();
     if blocked_settings.find_instance("global").is_none() {
@@ -430,19 +435,9 @@ fn m5_1_registration_acceptance() {
         });
     }
     let global_check = integration::check_environment(&blocked_settings, "global");
-    assert!(!global_check.eligible);
-    assert_eq!(global_check.block_reason, Some(BlockReason::GlobalInstance));
-    let global_status = integration::status(&blocked_settings, "global");
-    assert_eq!(global_status.state, RegistrationState::Blocked);
-    assert_eq!(global_status.block_reason, Some(BlockReason::GlobalInstance));
-    let global_reg = integration::register(&blocked_settings, "global", &RegisterOptions::read_only());
-    assert_eq!(global_reg.code, RegistrationCode::Blocked, "global register: {global_reg:?}");
-    assert!(!global_reg.changed);
-    let global_undo = integration::unregister(&blocked_settings, "global");
-    assert_eq!(global_undo.code, RegistrationCode::Blocked, "global unregister: {global_undo:?}");
-    assert!(!global_undo.changed);
-    assert!(!app_data.join("instances").join("global").join("integration").exists());
-    pass("12 global instance refused", "Blocked/GlobalInstance, no artifacts");
+    assert!(global_check.eligible, "global instance should be allowed in 0.5.1: {global_check:?}");
+    assert_eq!(global_check.block_reason, None);
+    pass("12 global instance allowed", "eligible; global is no longer hard-rejected");
 
     let shared_id = "m5qa_shared_instance";
     blocked_settings.instances.push(InstanceConfig {
@@ -454,18 +449,22 @@ fn m5_1_registration_acceptance() {
         version: String::new(),
         ..Default::default()
     });
+    // 与全局实例共用默认 HOME → 遗留共享环境：阻断自动注册/维护。
     let shared_check = integration::check_environment(&blocked_settings, shared_id);
-    assert!(!shared_check.eligible);
-    assert_eq!(shared_check.block_reason, Some(BlockReason::SharedOrCustomHome));
-    assert_eq!(integration::status(&blocked_settings, shared_id).block_reason, Some(BlockReason::SharedOrCustomHome));
+    assert!(!shared_check.eligible, "legacy shared HOME must be blocked: {shared_check:?}");
+    assert_eq!(shared_check.block_reason, Some(BlockReason::LegacySharedEnvironment));
+    assert_eq!(
+        integration::status(&blocked_settings, shared_id).block_reason,
+        Some(BlockReason::LegacySharedEnvironment)
+    );
     let shared_reg = integration::register(&blocked_settings, shared_id, &RegisterOptions::read_only());
     assert_eq!(shared_reg.code, RegistrationCode::Blocked, "shared register: {shared_reg:?}");
     assert!(!shared_reg.changed);
+    // 解除注册是清理入口，即使在遗留共享环境也不阻断（无记录 → AlreadyUnregistered）。
     let shared_undo = integration::unregister(&blocked_settings, shared_id);
-    assert_eq!(shared_undo.code, RegistrationCode::Blocked);
     assert!(!shared_undo.changed);
     assert!(!app_data.join("instances").join(shared_id).exists(), "blocked shared instance dir was created");
-    pass("13 shared-home instance refused", "Blocked/SharedOrCustomHome, no instance dir");
+    pass("13 legacy shared-HOME instance refused", "Blocked/LegacySharedEnvironment, no instance dir");
 
     let custom_id = "m5qa_custom_instance";
     let custom_home = PathBuf::from(&run_root).join("custom-home-must-not-exist");
@@ -479,21 +478,19 @@ fn m5_1_registration_acceptance() {
         version: String::new(),
         ..Default::default()
     });
+    // 自定义 DSH_HOME 尚不存在/未由 DSH 初始化 → 不注册、不写入。
     let custom_check = integration::check_environment(&blocked_settings, custom_id);
-    assert!(!custom_check.eligible);
-    assert_eq!(custom_check.block_reason, Some(BlockReason::SharedOrCustomHome));
+    assert!(!custom_check.eligible, "uninitialized custom home must be blocked: {custom_check:?}");
+    assert_eq!(custom_check.block_reason, Some(BlockReason::HomeNotInitialized));
     let custom_status = integration::status(&blocked_settings, custom_id);
     assert_eq!(custom_status.state, RegistrationState::Blocked);
-    assert_eq!(custom_status.block_reason, Some(BlockReason::SharedOrCustomHome));
+    assert_eq!(custom_status.block_reason, Some(BlockReason::HomeNotInitialized));
     let custom_reg = integration::register(&blocked_settings, custom_id, &RegisterOptions::read_only());
     assert_eq!(custom_reg.code, RegistrationCode::Blocked, "custom home register: {custom_reg:?}");
     assert!(!custom_reg.changed);
-    let custom_undo = integration::unregister(&blocked_settings, custom_id);
-    assert_eq!(custom_undo.code, RegistrationCode::Blocked);
-    assert!(!custom_undo.changed);
     assert!(!custom_home.exists(), "blocked custom home directory was created");
     assert!(!app_data.join("instances").join(custom_id).exists());
-    pass("14 custom-home instance refused", "Blocked/SharedOrCustomHome, no custom/instance dir");
+    pass("14 uninitialized custom home refused", "Blocked/HomeNotInitialized, no custom/instance dir");
 
     let other_profile_id = "m5qa_other_profile";
     blocked_settings.instances.push(InstanceConfig {
@@ -505,15 +502,12 @@ fn m5_1_registration_acceptance() {
         version: String::new(),
         ..Default::default()
     });
+    // 0.5.1 起 Profile 不再限定 web（只需合法且同 HOME 唯一）。
     let profile_check = integration::check_environment(&blocked_settings, other_profile_id);
-    assert!(!profile_check.eligible);
-    assert_eq!(profile_check.block_reason, Some(BlockReason::UnsupportedProfile));
-    let profile_reg = integration::register(&blocked_settings, other_profile_id, &RegisterOptions::read_only());
-    assert_eq!(profile_reg.code, RegistrationCode::Blocked);
-    assert!(!profile_reg.changed);
-    assert!(!app_data.join("instances").join(other_profile_id).exists());
-    pass("15 non-web profile refused", "Blocked/UnsupportedProfile, no instance dir");
-
+    assert!(profile_check.eligible, "non-web profile should be allowed in 0.5.1: {profile_check:?}");
+    assert_eq!(profile_check.block_reason, None);
+    assert!(!app_data.join("instances").join(other_profile_id).exists(), "check_environment must not create files");
+    pass("15 non-web profile allowed", "eligible; check_environment wrote nothing");
     // 9) Hand state to the isolated DSH Web status phase.
     let state_path = PathBuf::from(required_env("DSH_LAUNCH_CONSOLE_M5QA_STATE"));
     let state = serde_json::json!({

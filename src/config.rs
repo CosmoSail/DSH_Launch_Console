@@ -10,9 +10,48 @@
 
 use std::path::PathBuf;
 
+/// 单元测试专用隔离根：不读宿主真实 `%TEMP%`/`LOCALAPPDATA`/版本缓存，也不影响集成测试
+/// （集成测试链接的是非 `cfg(test)` 的库，仍按显式环境变量隔离）。
+#[cfg(test)]
+fn unit_test_sandbox_root() -> &'static std::path::Path {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest
+            .parent()
+            .unwrap_or(manifest.as_path())
+            .join(".dev")
+            .join("w56-work")
+            .join("unit-sandbox")
+            .join(format!("pid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::create_dir_all(root.join("temp"));
+        let _ = std::fs::create_dir_all(root.join("data"));
+        root
+    })
+}
+
+/// 仅用于显式 opt-in 的单元测试 e2e（需要按 harness 设置的 DSH_LAUNCH_CONSOLE_* / TEMP
+/// 定位真实隔离夹具，如 M5 e2e）。普通单元测试不设置该标志，一律走工作区沙箱。
+#[cfg(test)]
+fn unit_test_uses_external_harness() -> bool {
+    env_nonempty("DSH_LAUNCH_CONSOLE_M5_IT").is_some()
+}
+
 /// 数据目录：直接用系统临时目录，**不创建任何目录**。
+/// 单元测试下重定向到进程专属的工作区沙箱，避免读写真实 `%TEMP%` 中的产品文件/缓存。
 pub fn data_dir() -> PathBuf {
-    std::env::temp_dir()
+    #[cfg(test)]
+    {
+        if unit_test_uses_external_harness() {
+            return std::env::temp_dir();
+        }
+        return unit_test_sandbox_root().join("temp");
+    }
+    #[cfg(not(test))]
+    {
+        std::env::temp_dir()
+    }
 }
 
 /// 启动器自己的持久化根目录（**唯一会主动创建目录的地方**）。
@@ -21,7 +60,25 @@ pub fn data_dir() -> PathBuf {
 /// 因为自管的 DSH 版本按设计要长期留着，不能放临时目录。
 /// 可用 `DSH_LAUNCH_CONSOLE_DATA` 覆盖（测试用独立目录）。
 pub fn app_data_dir() -> PathBuf {
-    if let Some(v) = env_nonempty("DSH_LAUNCH_CONSOLE_DATA") {
+    #[cfg(test)]
+    {
+        if unit_test_uses_external_harness() {
+            return app_data_dir_from_override(
+                env_nonempty("DSH_LAUNCH_CONSOLE_DATA").as_deref(),
+            );
+        }
+        return unit_test_sandbox_root().join("data");
+    }
+    #[cfg(not(test))]
+    {
+        return app_data_dir_from_override(env_nonempty("DSH_LAUNCH_CONSOLE_DATA").as_deref());
+    }
+}
+
+/// 把显式的 `DSH_LAUNCH_CONSOLE_DATA` 覆盖值解析为应用数据目录。
+/// 单独抽出便于单元测试验证覆盖语义而不改进程全局环境变量。
+fn app_data_dir_from_override(override_value: Option<&str>) -> PathBuf {
+    if let Some(v) = override_value.filter(|v| !v.is_empty()) {
         return PathBuf::from(v);
     }
     #[cfg(windows)]
@@ -204,12 +261,12 @@ pub fn instance_server_log(id: &str) -> PathBuf {
 
 /// 启动器日志。
 pub fn launcher_log() -> PathBuf {
-    std::env::temp_dir().join("DSH-Launch-Console.log")
+    data_dir().join("DSH-Launch-Console.log")
 }
 
 /// DSH 服务输出日志（第一个实例用的历史路径；其余实例见 [`instance_server_log`]）。
 pub fn server_log() -> PathBuf {
-    std::env::temp_dir().join("DSH-Launch-Console-server.log")
+    data_dir().join("DSH-Launch-Console-server.log")
 }
 
 /// 设置文件（JSON）。放临时目录，不新建目录。
@@ -295,6 +352,71 @@ pub fn home_dir() -> PathBuf {
     #[cfg(unix)]
     {
         std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    }
+}
+
+/// 把用户填写的 DSH_HOME 变成绝对路径（展开 `~`，折叠 `.` / `..`）。
+/// 不创建目录、不要求路径存在。
+pub fn absolute_home_path(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let raw = path.to_string_lossy();
+    let expanded = if raw == "~" {
+        home_dir()
+    } else if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        home_dir().join(rest)
+    } else if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut out = PathBuf::new();
+    for comp in expanded.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// 规范化后的实际 DSH_HOME 路径（用于存储/显示）：存在时取 canonicalize，
+/// 否则退回归一化后的绝对路径。
+pub fn normalized_home_path(path: &std::path::Path) -> PathBuf {
+    let abs = absolute_home_path(path);
+    let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+    let raw = canon.to_string_lossy().to_string();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{}", rest));
+    }
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    canon
+}
+
+/// 归属比较用的 DSH_HOME 键：规范化、去掉 Windows `\\?\` 前缀、去掉末尾分隔符，
+/// Windows 下忽略大小写。`实例 ID + 实际 DSH_HOME + Profile` 的 DSH_HOME 部分用它比较。
+pub fn normalized_home_key(path: &std::path::Path) -> String {
+    let p = normalized_home_path(path);
+    let raw = p.to_string_lossy().to_string();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{}", rest)
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    };
+    let trimmed = stripped.trim_end_matches(['\\', '/']).to_string();
+    #[cfg(windows)]
+    {
+        trimmed.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed
     }
 }
 
@@ -411,7 +533,7 @@ mod tests {
     /// **静默接管**上一份 `home`（profile、数据、登录凭据）和自装版本。
     #[test]
     fn existing_instance_ids_scans_the_instances_layout() {
-        let root = std::env::temp_dir().join(format!("dsh-instance-ids-{}", std::process::id()));
+        let root = super::data_dir().join(format!("dsh-instance-ids-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for d in [
             root.join("instances").join("inst2"),
@@ -438,16 +560,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// 同一个回归，但走 `DSH_LAUNCH_CONSOLE_DATA` → `app_data_dir()` 那条真实路径。
-    /// 只设这一个变量：`app_data_dir()` 是它唯一的读者。
+    /// 同一个回归，但走 `DSH_LAUNCH_CONSOLE_DATA` 覆盖值 → 应用数据目录的真实解析路径。
+    /// 直接注入覆盖值，不改进程全局环境变量，避免并行测试互相干扰。
     #[test]
     fn existing_instance_ids_honors_the_data_dir_override() {
-        let root = std::env::temp_dir().join(format!("dsh-appdata-ids-{}", std::process::id()));
+        let root = super::data_dir().join(format!("dsh-appdata-ids-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("instances").join("inst5")).unwrap();
-        std::env::set_var("DSH_LAUNCH_CONSOLE_DATA", &root);
-        let ids = super::existing_instance_ids();
-        std::env::remove_var("DSH_LAUNCH_CONSOLE_DATA");
+        let resolved = super::app_data_dir_from_override(Some(&root.to_string_lossy()));
+        assert_eq!(resolved, root, "显式覆盖值应直接作为应用数据目录");
+        let ids = super::existing_instance_ids_in(&resolved);
         assert!(
             ids.contains("inst5"),
             "覆盖数据目录后仍要扫到 instances/ 下的 id: {:?}",

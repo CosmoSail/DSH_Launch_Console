@@ -28,7 +28,7 @@ use dsh_launch_console::integration::{
     self, AuthorizationMode, ConnectionEvidence, MaintenanceCode, MaintenanceState,
     MaintenanceOptions, RegisterOptions, RegistrationCode, RegistrationState,
 };
-use dsh_launch_console::settings::{InstanceConfig, Settings};
+use dsh_launch_console::settings::Settings;
 use dsh_launch_console::winproc;
 use serde_json::{json, Value};
 use std::fs;

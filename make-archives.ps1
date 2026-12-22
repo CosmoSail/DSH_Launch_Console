@@ -48,13 +48,13 @@ New-Item -ItemType Directory -Force -Path 'Output' | Out-Null
 # which would also drag this file back into an encoding dependency).
 $bat = @(Get-ChildItem -File -Filter '*.bat' | Select-Object -ExpandProperty Name)
 $common = @('Cargo.toml', 'Cargo.lock', 'build.rs', 'icon.ico', 'icon.svg',
-            'README.md', 'installer.iss', 'install.sh', 'build-linux.sh')
+            'README.md', 'LICENSE', 'installer.iss', 'install.sh', 'build-linux.sh')
 
 if ($Only -in @('all', 'windows')) {
   Write-Output '[2/3] Windows source archive ...'
   $zip = "Output\DSH_Launch_Console-$ver-windows-src.zip"
   Remove-Item $zip -Force -ErrorAction SilentlyContinue
-  $winItems = @('src') + $common + $bat + @('make-archives.ps1', 'docs')
+  $winItems = @('src', 'tests') + $common + $bat + @('make-archives.ps1', 'docs')
   Compress-Archive -Path $winItems -DestinationPath $zip -Force
   Write-Output ("      done: " + $zip)
 }
@@ -69,6 +69,7 @@ if ($Only -in @('all', 'linux')) {
   Copy-Item 'src\*' (Join-Path $stage 'src') -Recurse -Force
   # README screenshots: without them the README in the tarball has broken images
   Copy-Item 'docs' $stage -Recurse -Force
+  Copy-Item 'tests' $stage -Recurse -Force
 
   # Note on hashes: the archives are NOT byte-reproducible -- Rust builds are not,
   # NTFS returns directory entries in varying order, and gzip stores a timestamp.

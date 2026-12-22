@@ -38,6 +38,8 @@ fn label(state: State) -> &'static str {
         State::Disabled => tr!("未启用"), State::Checking => tr!("正在检测"),
         State::WaitingConnection => tr!("等待连接"), State::Connected => tr!("已连接"),
         State::NeedsRepair => tr!("需要修复"), State::Conflict => tr!("配置冲突"),
+        State::WaitingRestart => tr!("等待重启"),
+        State::LegacyShared => tr!("遗留共享环境"),
     }
 }
 
@@ -164,7 +166,9 @@ impl Maintenance {
         let (fg, bg) = match state {
             State::Connected => (theme::ok(), theme::ok_soft()),
             State::Checking => (theme::accent(), theme::accent_soft()),
-            State::NeedsRepair | State::Conflict => (theme::warn(), theme::warn_soft()),
+            State::NeedsRepair | State::Conflict | State::WaitingRestart | State::LegacyShared => {
+                (theme::warn(), theme::warn_soft())
+            }
             _ => (theme::dim(), theme::surface()),
         };
         ui.horizontal_wrapped(|ui| {
@@ -172,6 +176,7 @@ impl Maintenance {
                 State::Disabled => Mark::Ring, State::Checking => Mark::Arc,
                 State::WaitingConnection => Mark::Clock, State::Connected => Mark::Dot,
                 State::NeedsRepair => Mark::Diamond, State::Conflict => Mark::Alert,
+                State::WaitingRestart => Mark::Clock, State::LegacyShared => Mark::Alert,
             };
             marked_chip(ui, label(state), fg, bg, mark);
             if let Some(mode) = s.authorization_mode {
@@ -180,11 +185,27 @@ impl Maintenance {
             }
         });
         if state == State::Checking { return true; }
+        if state == State::LegacyShared {
+            // 完整说明只显示一次：优先使用状态里的文案，缺失时回退到标准文案。
+            if s.message.trim().is_empty() {
+                ui.colored_label(
+                    fg,
+                    tr!("与其它实例共用 HOME 或 Profile，请改为独立环境后再注册。"),
+                );
+            } else {
+                ui.colored_label(fg, &s.message);
+            }
+            return true;
+        }
+        if state == State::WaitingRestart {
+            ui.colored_label(fg, &s.message);
+            return true;
+        }
         if state == State::Conflict || state == State::NeedsRepair || s.disabled {
             ui.colored_label(fg, &s.message);
             if let Some(next) = &s.next_step { ui.weak(next); }
         } else if state == State::WaitingConnection {
-            ui.weak(tr!("请在目标宿主调用只读 status，再检查连接。"));
+            ui.weak(tr!("在目标宿主调用只读 status 完成验证。"));
         }
         let Some(id) = s.registration_id.clone() else { return state == State::Conflict; };
         if s.disabled || editing { return editing; }
@@ -194,7 +215,7 @@ impl Maintenance {
         let mut toggle = false;
         ui.horizontal_wrapped(|ui| {
             toggle = ui.add_enabled(enabled || state != State::Conflict, egui::Checkbox::new(&mut enabled, tr!("自动维护")))
-                .on_hover_text(tr!("仅在旧程序已不存在、归属明确且权限不变时自动修复路径。")) .changed();
+                .on_hover_text(tr!("仅在旧程序不存在且归属明确时自动修复路径。")) .changed();
             check = btn_secondary(ui, tr!("检查连接")).clicked();
             if s.can_repair && state == State::NeedsRepair && btn_secondary(ui, tr!("修复注册…")).clicked() {
                 self.confirm = Some(id.clone());

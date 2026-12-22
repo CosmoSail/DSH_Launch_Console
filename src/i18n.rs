@@ -101,6 +101,29 @@ pub fn arg<T: std::fmt::Display>(v: T) -> String {
 /// 同一 package 的二进制测试（app.rs）也会用，所以不做 `cfg(test)` 门控。
 pub static TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// RAII 语言隔离：拿测试锁、切换到指定语言，Drop 时恢复原语言（panic 也恢复）。
+#[cfg(test)]
+pub(crate) struct TestLanguageGuard {
+    _guard: std::sync::MutexGuard<'static, ()>,
+    previous: Lang,
+}
+
+#[cfg(test)]
+impl Drop for TestLanguageGuard {
+    fn drop(&mut self) {
+        set(self.previous);
+    }
+}
+
+/// 需要断言本地化文案的单元测试入口：串行化全局语言并给出确定语言。
+#[cfg(test)]
+pub(crate) fn test_language(lang: Lang) -> TestLanguageGuard {
+    let guard = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = if is_en() { Lang::En } else { Lang::Zh };
+    set(lang);
+    TestLanguageGuard { _guard: guard, previous }
+}
+
 fn table() -> &'static HashMap<&'static str, &'static str> {
     static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
     MAP.get_or_init(|| ENTRIES.iter().copied().collect())
@@ -132,9 +155,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("等待连接", "Waiting for connection"),
     ("已连接", "Connected"),
     ("需要修复", "Repair needed"),
-    ("请在目标宿主调用只读 status，再检查连接。", "Call read-only status in the target host, then check the connection."),
     ("自动维护", "Automatic maintenance"),
-    ("仅在旧程序已不存在、归属明确且权限不变时自动修复路径。", "Repair paths only when the old program is gone, ownership is verified and permissions remain unchanged."),
     ("检查连接", "Check connection"),
     ("修复注册…", "Repair registration…"),
     ("将登记的启动器路径切换为当前程序（{} → {}），保留现有权限。确认切换？", "Switch the registered launcher path to the current program ({} → {}) without changing permissions?"),
@@ -229,12 +250,8 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("修复后复核 Profile/Bundle 未通过（{}）；已尝试恢复原受管字段", "Post-repair verification of the profile/Bundle failed ({}); attempted to restore the original managed fields"),
     ("新建独立实例", "New independent instance"),
     ("使用全局安装", "Global installation"),
-    ("为此实例自动注册只读 MCP", "Auto-register read-only MCP for this instance"),
-    ("仅在安装完成或启动前尝试一次。不会授予写权限，注册失败不影响创建或启动。", "Try once after installation or before startup. No write access is granted. Registration failure will not prevent creation or startup."),
-    ("仅支持 Windows、web Profile 和 DSH 0.3.0-rc.2。仍可正常创建实例。", "Requires Windows, the web profile and DSH 0.3.0-rc.2. You can still create the instance."),
     ("创建实例", "Create instance"),
     ("实例未能保存，未启用自动注册。请检查数据目录。", "Could not save the instance. Auto-registration is off. Check the data directory."),
-    ("取消自动注册", "Cancel auto-registration"),
     ("自动注册未完成，不会自动重试：{}", "Auto-registration failed. No automatic retries: {}"),
     // Manual MCP registration and the integration backend's diagnostics.
     ("MCP 注册", "MCP registration"),
@@ -244,17 +261,9 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("请等待实例配置更新完成。", "Waiting for the instance configuration to update."),
     ("操作超时。请先核实当前配置，不要重复提交。", "Timed out. Verify the configuration before submitting again."),
     ("无法读取注册状态，请重新选择实例。", "Could not read registration status. Reselect this instance."),
-    ("正在读取注册状态…", "Reading registration status…"),
-    ("已注册 · 连接未验证", "Registered · Connection unverified"),
     ("暂不可用", "Unavailable"),
     ("配置冲突", "Configuration conflict"),
-    ("允许此 Profile 的 Agent 创建、启停和删除实例、打开浏览器及修改启动器设置。仅授权可信的 Agent。", "Agents in this profile will be able to create, start, stop and delete instances, open the browser and change launcher settings. Grant access only to trusted agents."),
-    ("授权写入并注册", "Grant write access and register"),
-    ("仅解除此实例当前 Profile 的受管注册，不删除实例。", "Remove only the managed registration for this instance and profile. The instance will not be deleted."),
     ("确认解除注册", "Confirm removal"),
-    ("注册（只读）", "Register (read-only)"),
-    ("允许写入…", "Allow writes…"),
-    ("解除注册…", "Unregister…"),
     ("未注册", "Not registered"),
     ("只读", "Read-only"),
     ("允许写入", "Write access"),
@@ -269,16 +278,15 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("无法解析版本号", "Cannot parse the version number"),
     ("DSH 入口缺少父目录", "The DSH entry point has no parent directory"),
     ("未找到目标 DSH 的版本信息", "Version information for the target DSH installation was not found"),
-    ("当前平台尚未验证；仅支持 Windows + DSH 0.3.0-rc.2 + web Profile + 独立自管 home 的实例", "Unsupported platform. Registration requires Windows, DSH 0.3.0-rc.2, the web profile and a separate launcher-managed home."),
-    ("全局实例使用共享的默认 DSH_HOME，不接管、不写入", "The global instance shares the default DSH_HOME. Registration is unavailable."),
-    ("共享或自定义 DSH_HOME 的实例尚未验证，不写入；请改用独立自管 home 的实例", "Shared or custom DSH_HOME is not supported. Use a separate launcher-managed home."),
-    ("仅验证了 web Profile；其它 Profile 不写入", "Only the web profile has been verified. Other profiles will not be modified."),
-    ("当前环境不满足已验证的注册条件", "This environment does not meet the registration requirements"),
-    ("目标 DSH 版本 {} 尚未验证（仅验证 {}）；只提示、不写入", "DSH {} is unverified. Only {} is supported. No changes made."),
-    ("无法确认目标 DSH 对 Node 的版本要求；只提示、不写入", "Cannot determine the Node.js requirement for this DSH version. No changes made."),
-    ("未找到 Node.js；请先安装兼容版本的 Node", "Node.js not found. Install a compatible version first."),
+    ("当前环境不满足注册条件", "This environment does not meet the registration requirements"),
+    ("目标 DSH 版本无效或缺失（{}）；只提示、不写入", "The target DSH version is invalid or missing ({}). No changes made."),
+    ("无法启动目标 DSH 命令行：{}", "Could not start the target DSH CLI: {}"),
+    ("目标 DSH 命令行 --help 探测超时", "Timed out probing the target DSH CLI (--help)"),
+    ("目标 DSH 命令行 --help 退出码异常（{}）", "The target DSH CLI exited with an unexpected code during --help ({})"),
+    ("目标 DSH 命令行帮助中缺少 plugin / --profile / --dump-config", "The target DSH CLI help is missing plugin / --profile / --dump-config"),
+    ("目标 DSH 命令行能力不满足 MCP 注册要求（{}）；只提示、不写入", "The target DSH CLI does not provide the capabilities required for MCP registration ({}). No changes made."),
     ("无法读取 Node 版本", "Cannot read the Node.js version"),
-    ("当前 Node 版本 {} 不满足 DSH {} 的 engines.node 要求 {}；请换用兼容的 Node 后重试", "Node.js {} does not meet the requirement for DSH {} ({}). Switch to a compatible version and retry."),
+    ("未找到 Node.js；请先安装 Node.js", "Node.js not found. Install Node.js first."),
     ("未找到 pnpm；请安装 pnpm（≥10）并确保在 PATH 中", "pnpm not found. Install pnpm 10 or later and add it to PATH."),
     ("无法读取 pnpm 版本", "Cannot read the pnpm version"),
     ("pnpm 版本 {} 过低（需要 ≥10）；请升级 pnpm", "pnpm {} is too old. Upgrade to pnpm 10 or later."),
@@ -310,7 +318,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("注册记录的受管标识与当前实例不一致", "Managed registration identifiers do not match this instance"),
     ("注册记录字段不完整", "Incomplete registration record"),
     ("注册记录的传输类型不是 stdio", "The registration does not use stdio"),
-    ("注册记录的 DSH 版本不是已验证版本", "The registered DSH version is unverified"),
+    ("注册记录的 DSH 版本无效", "The registered DSH version is invalid"),
     ("注册记录中的程序路径不是绝对路径", "The registered program path is not absolute"),
     ("启动器路径已变化，现有注册指向旧程序；请先解除注册，再重新注册", "The registration points to a previous launcher path. Unregister before registering again."),
     ("注册的 Bundle 清单缺失或无法读取", "The registered bundle manifest is missing or unreadable"),
@@ -720,7 +728,7 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("MCP 注册意向：完成后的结果无法更新（意图文件不可读）", "MCP registration intent: finished result could not be recorded (intent file unreadable)"),
     ("{}；{}", "{}; {}"),
     ("不支持的注册意向格式版本：{}；拒绝复用", "Unsupported registration intent format version: {}; refusing to reuse"),
-    ("全局 DSH 版本 {} 尚未验证；不绑定自动注册意向", "Global DSH version {} has not been verified; no automatic registration intent bound"),
+    ("全局 DSH 版本 {} 无效；不绑定自动注册意向", "Global DSH version {} is invalid; no automatic registration intent bound"),
     ("创建 Bundle 目录失败：{}", "Could not create the bundle directory: {}"),
     ("创建实例数据目录失败：{}", "Could not create the instance data directory: {}"),
     ("删除注册意向失败：{}", "Could not delete the registration intent: {}"),
@@ -755,12 +763,195 @@ pub const ENTRIES: &[(&str, &str)] = &[
     ("注册意向格式版本不匹配，拒绝复用", "Registration intent format version mismatch; refusing to reuse"),
     ("注册意向格式版本不匹配；拒绝复用", "Registration intent format version mismatch; refusing to reuse"),
     ("注册意向的 Profile 键不匹配，拒绝复用", "Registration intent profile key mismatch; refusing to reuse"),
-    ("目标 DSH 版本 {} 尚未验证；不绑定自动注册意向", "Target DSH version {} has not been verified; no automatic registration intent bound"),
+    ("目标 DSH 版本 {} 无效；不绑定自动注册意向", "Target DSH version {} is invalid; no automatic registration intent bound"),
     ("移除后无法读取 Profile 配置：{}", "Could not read the profile configuration after removal: {}"),
     ("等待安装/环境可用后自动注册只读 MCP（仅尝试一次）", "Waiting for installation/environment availability to auto-register read-only MCP (single attempt)"),
     ("自动注册已完成一次尝试（不再自动重试）", "Auto-registration has made one attempt (no automatic retry)"),
     ("读取 Profile 组合配置失败（退出码 {}）：{}", "Could not read the composed profile configuration (exit code {}): {}"),
     ("读取 Profile 组合配置超时：{}", "Timed out reading the composed profile configuration: {}"),
+    // 0.5.1：MCP 模式 / 唯一 Profile / 默认或自定义 DSH_HOME / 事务保护 / 外部宿主。
+    ("与其它实例共用 HOME 或 Profile，请改为独立环境后再注册。", "This instance shares its HOME or profile with another instance. Switch it to an independent environment before registering."),
+    ("允许写入：Agent 可管理实例、打开浏览器并修改启动器设置。", "Write: agents can manage instances, open the browser, and modify launcher settings."),
+    ("仅解除本实例的 MCP 注册，不删除实例。", "Remove only this instance's MCP registration; the instance is kept."),
+    ("仅在旧程序不存在且归属明确时自动修复路径。", "Repair the path only when the old program is gone and ownership is clear."),
+    ("在目标宿主调用只读 status 完成验证。", "Verify the connection by calling the read-only status tool from the target host."),
+    ("MCP 模式", "MCP mode"),
+    ("关闭", "Off"),
+    ("默认", "Default"),
+    ("自动生成，可修改", "Generated automatically; editable"),
+    ("自定义 DSH_HOME 路径", "Custom DSH_HOME path"),
+    ("请填写 DSH_HOME 路径", "Enter a DSH_HOME path."),
+    ("不能使用全局实例的 Profile「{}」", "The global instance's profile “{}” cannot be used."),
+    ("同一 DSH_HOME 下已有实例使用这个 Profile：{}", "Another instance in this DSH_HOME already uses this profile: {}"),
+    ("查看运行日志 →", "View run log →"),
+    ("请先改为独立环境", "Change to a unique DSH_HOME and profile first."),
+    ("等待重启", "Waiting for restart"),
+    ("遗留共享环境", "Legacy shared environment"),
+    ("检测到外部启动的 DSH 正在运行；重启宿主后生效。运行期间只检查、不自动修改配置。", "An externally started DSH is running; changes take effect after the host restarts. While it runs, configuration is only checked, never modified automatically."),
+    ("单独指定 DSH_HOME", "Use a custom DSH_HOME"),
+    ("开：使用自定义 DSH_HOME；关：使用启动器为该实例分配的默认路径（instances/<id>/home）。同一 DSH_HOME 下每个实例的 Profile 必须唯一。", "On: use a custom DSH_HOME. Off: use the launcher-assigned default path for this instance (instances/<id>/home). Profiles must be unique within the same DSH_HOME."),
+    ("当前默认路径", "Current default path"),
+    ("Profile 不能为空", "Profile cannot be empty"),
+    ("Profile 最长 48 个字符", "Profile can be at most 48 characters"),
+    ("Profile 只能包含字母、数字、连字符、下划线和 ASCII 点号 .（点号不能在开头或结尾）", "Profile may contain only letters, digits, hyphens, underscores, and ASCII periods (.). A period cannot be first or last."),
+    ("Profile 名与系统保留名冲突", "The profile name conflicts with a reserved system name"),
+    ("不能使用全局实例的 Profile", "The global instance's profile cannot be used"),
+    ("同一 DSH_HOME 下已有实例使用这个 Profile", "Another instance in this DSH_HOME already uses this profile"),
+    ("该 DSH_HOME 已被其它实例使用", "This DSH_HOME is already used by another instance"),
+    ("该实例已注册 MCP：请先解除注册，再修改 Profile 或 DSH_HOME", "This instance has a registered MCP entry. Unregister it before changing Profile or DSH_HOME."),
+    ("当前平台不受支持；仅支持 Windows", "Unsupported platform. Only Windows is supported."),
+    (
+        "当前实例未安装 DSH，请先到「版本」安装。",
+        "DSH is not installed for this instance. Install it on the Versions tab first.",
+    ),
+    ("Profile 名不合法；请使用字母、数字、连字符、下划线和 ASCII 点号 .（点号不能在开头或结尾）", "Invalid profile name; use only letters, digits, hyphens, underscores, and ASCII periods (.). A period cannot be first or last."),
+    ("初始化实例 Profile 失败：{}", "Could not initialize the instance profile: {}"),
+    ("Profile 目录已存在但缺少 package.json（{}）；不会覆盖，请手动检查或删除该目录后重试", "The profile directory exists but has no package.json ({}). It will not be overwritten; inspect it manually or remove that directory and retry."),
+    ("未找到可用的 DSH，无法初始化 Profile；请先安装 DSH。", "No usable DSH installation was found to initialize the profile. Install DSH first."),
+    ("无法启动 DSH 初始化 Profile：{}", "Could not start the DSH profile initializer: {}"),
+    ("初始化 Profile 超时；未写入半成品", "Profile initialization timed out; nothing partial was kept."),
+    ("初始化 Profile 失败（退出码 {}）：{}", "Profile initialization failed (exit code {}): {}"),
+    ("DSH 初始化命令成功但未找到 Profile 清单", "The DSH initializer reported success but no profile manifest was found."),
+    ("DSH_HOME 不是目录：{}", "DSH_HOME is not a directory: {}"),
+    ("自定义 DSH_HOME 不存在或尚未由 DSH 初始化（缺少 profiles 目录）；请先在该目录启动一次 DSH，或改用默认路径", "The custom DSH_HOME does not exist or has not been initialized by DSH (profiles directory missing). Start DSH once in that directory or use the default path."),
+    ("Profile 在检查后被其它程序修改；未写入，请重试", "The profile was modified by another program after the check; nothing was written; try again"),
+    ("临时副本 --dump-config 演练超时；未写入真实 Profile", "Rehearsal --dump-config on the temporary copy timed out; the real profile was not modified"),
+    ("临时副本 --dump-config 演练失败；未写入真实 Profile", "Rehearsal --dump-config on the temporary copy failed; the real profile was not modified"),
+    ("临时副本 --dump-config 演练失败（{}）；未写入真实 Profile", "Rehearsal --dump-config on the temporary copy failed ({}); the real profile was not modified"),
+    ("临时副本演练的受管字段与生成内容不一致；未写入真实 Profile", "The managed fields produced by the temporary-copy rehearsal differ from the generated content; the real profile was not modified"),
+    ("临时副本演练中受管条目被禁用；未写入真实 Profile", "The managed entry is disabled in the temporary-copy rehearsal; the real profile was not modified"),
+    ("临时副本演练中未找到受管条目；未写入真实 Profile", "The managed entry was not found in the temporary-copy rehearsal; the real profile was not modified"),
+    ("Profile 清单格式不正确", "The profile manifest has an unsupported format"),
+    ("生成演练 Profile 清单失败：{}", "Could not generate the rehearsal profile manifest: {}"),
+    ("创建目录联接失败", "Could not create the directory junction"),
+    ("删除 {} 失败：{}", "Could not delete {}: {}"),
+    ("创建 DSH_HOME 目录失败：{}", "Could not create the DSH_HOME directory: {}"),
+    ("dsh plugin add 返回成功但复核不一致（{}）；已回滚本次修改，未写入注册记录", "dsh plugin add reported success but verification failed ({}); rolled back this change; no registration record was written"),
+    ("dsh plugin add 返回成功但复核不一致（{}）；回滚未确认成功，请人工检查", "dsh plugin add reported success but verification failed ({}); rollback could not be confirmed, check manually"),
+    ("dsh plugin add 返回成功但组合配置复核未通过（{}）；已回滚本次修改，未写入注册记录", "dsh plugin add reported success but composed-config verification failed ({}); rolled back this change; no registration record was written"),
+    ("dsh plugin add 返回成功但组合配置复核未通过（{}）；回滚未确认成功，请人工检查", "dsh plugin add reported success but composed-config verification failed ({}); rollback could not be confirmed, check manually"),
+    ("dsh plugin add 后无法读取 Profile 清单；已回滚本次修改", "Could not read the profile manifest after dsh plugin add; rolled back this change"),
+    ("dsh plugin add 后无法读取 Profile 清单；回滚未确认成功，请人工检查", "Could not read the profile manifest after dsh plugin add; rollback could not be confirmed, check manually"),
+    ("Profile 配置中除启动器受管条目外还有其它变化；不覆盖，按失败回滚", "The profile configuration changed in ways other than the launcher's managed entry; not overwritten, rolled back as a failure"),
+    ("写注册记录失败（{}）；已回滚 Profile 中的注册与配置", "Could not save the registration record ({}); rolled back the registration and configuration in the profile"),
+    ("{}；已回滚本次受管条目并恢复 Profile 配置，未写入注册记录", "{}; rolled back this managed entry and restored the profile configuration; no registration record was written"),
+    ("{}；Profile 中可能残留本次条目且回滚未确认成功，请人工检查", "{}; this entry may remain in the profile and rollback could not be confirmed; check manually"),
+    ("{}（已回滚本次修改）", "{} (rolled back this change)"),
+    ("{}（回滚未确认成功，请人工检查）", "{} (rollback could not be confirmed; check manually)"),
+    ("{}；已恢复原注册（{}）", "{}; restored the previous registration ({})"),
+    ("{}；恢复原注册也失败：{}", "{}; restoring the previous registration also failed: {}"),
+    (
+        "当前实例未安装 DSH（安装状态：不安装）。请先安装一个版本后再启动。",
+        "DSH is not installed for this instance (installation is set to none). Install a version before starting.",
+    ),
+    ("创建实例版本目录失败：{}", "Could not create the instance versions directory: {}"),
+    ("创建安装锁失败：{}", "Could not create the install lock: {}"),
+    (
+        "等待安装锁超时：该实例另有安装任务仍在进行，请稍后重试。",
+        "Timed out waiting for the install lock: another install for this instance is still running; try again later.",
+    ),
+    ("DSH {} 已安装，跳过重复下载", "DSH {} is already installed; skipping the download"),
+    (
+        "等待安装 {} 超时，尚未开始下载。",
+        "Timed out waiting to install {}; the download has not started.",
+    ),
+    ("创建暂存安装目录失败：{}", "Could not create the staging install directory: {}"),
+    ("执行 npm 失败：{}", "Could not run npm: {}"),
+    (
+        "安装 {} 超时（{} 秒）；已终止安装进程并清理暂存目录，原版本和配置未改变，可重试。",
+        "Timed out installing {} after {} seconds. The installer process was terminated and the staging directory was removed; the previous version and configuration are unchanged. You can retry.",
+    ),
+    (
+        "等待 npm 安装进程失败：{}",
+        "Failed while waiting for the npm installer process: {}",
+    ),
+    (
+        "npm 报成功，但没找到 {} 的入口——安装可能不完整，已清理暂存目录。",
+        "npm reported success, but the entry point for {} is missing. The installation may be incomplete; the staging directory was removed.",
+    ),
+    (
+        "无法替换旧的无效版本目录：{}；安装已回滚",
+        "Could not replace the old invalid version directory: {}; the installation was rolled back",
+    ),
+    (
+        "安装完成但无法启用版本 {}：{}；原目录和配置未改变",
+        "Installation finished but version {} could not be enabled: {}; the original directory and configuration are unchanged",
+    ),
+    ("DSH {} 安装完成", "DSH {} installed"),
+    ("找不到实例：{}", "Instance not found: {}"),
+    ("修改操作", "modifying an instance"),
+    ("创建操作", "creating an instance"),
+    ("启动操作", "starting an instance"),
+    ("停止操作", "stopping an instance"),
+    ("打开操作", "opening an instance"),
+    ("修改设置操作", "changing settings"),
+    ("删除操作", "deleting an instance"),
+    ("安装版本操作", "installing a version"),
+    (
+        "全局实例不能对自己执行{}（请操作非全局实例）",
+        "Cannot perform this action on the global instance itself: {}. Operate on a non-global instance instead.",
+    ),
+    (
+        "非全局调用者只能在自身或自己的后代下创建实例（不能选择祖先、global 或无关父实例）",
+        "A non-global caller may create instances only under itself or its own descendants (not under an ancestor, global, or an unrelated parent).",
+    ),
+    (
+        "全局实例固定为允许写入 MCP，不能设为关闭或只读",
+        "The global instance is fixed to write-access MCP; it cannot be set to off or read-only.",
+    ),
+    (
+        "调用者实例不存在（{}）：不能执行{}",
+        "Caller instance does not exist ({}). Cannot perform this action: {}.",
+    ),
+    (
+        "不能对自己执行{}（只能操作自己创建的后代实例）",
+        "Cannot perform this action on yourself: {}. You may only act on descendant instances you created.",
+    ),
+    (
+        "只能对自己创建的后代实例执行{}（不能操作祖先或无关实例）",
+        "Cannot perform this action on ancestors or unrelated instances: {}. You may only act on descendant instances you created.",
+    ),
+    ("版本号不合法：{}", "Invalid version: {}"),
+    (
+        "instance_install 需要具体非空版本号（不接受 none / global / 空串）",
+        "instance_install requires a concrete, non-empty version (none, global, and empty strings are not accepted)",
+    ),
+    (
+        "版本号必须为具体版本号（如 0.3.0-rc.4），不接受 latest 或范围表达式：{}",
+        "Version must be a concrete version (for example, 0.3.0-rc.4); latest and range expressions are not accepted: {}",
+    ),
+    (
+        "全局实例固定使用全局安装，不能为它安装自管版本",
+        "The global instance is fixed to the global installation; a self-managed version cannot be installed for it",
+    ),
+    (
+        "安装完成后目标实例已不存在：{}",
+        "The target instance no longer exists after installation: {}",
+    ),
+    (
+        "DSH {} 已安装并已选定，无需重复下载。",
+        "DSH {} is already installed and selected; no download is needed.",
+    ),
+    (
+        "DSH {} 已安装，已切换到该版本。",
+        "DSH {} is already installed; switched to this version.",
+    ),
+    (
+        "DSH {} 已安装到该实例并已选定。",
+        "DSH {} was installed for this instance and selected.",
+    ),
+    (
+        "DSH {} 已安装，但保存设置失败：{}",
+        "DSH {} is installed, but saving the settings failed: {}",
+    ),
+    (
+        "DSH {} 已安装但未能切换到该版本（{}）；已回滚新安装的版本目录，原配置未改变，可重试。",
+        "DSH {} was installed but could not be switched to that version ({}). The newly installed version directory was rolled back; the original configuration is unchanged, and you can retry.",
+    ),
+    (
+        "DSH {} 已安装但未能切换到该版本（{}）；原配置未改变，可重试。",
+        "DSH {} was installed but could not be switched to that version ({}). The original configuration is unchanged, and you can retry.",
+    ),
 ];
 
 #[cfg(test)]

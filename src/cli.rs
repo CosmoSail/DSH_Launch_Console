@@ -6,10 +6,13 @@
 
 use dsh_launch_console::config;
 use dsh_launch_console::control::{self, Command};
+use dsh_launch_console::{i18n, settings};
 use serde_json::Value;
 
 /// CLI 主流程：解析、执行（在线/离线）、按需等待、输出、退出。
 pub fn run_cli(args: &[String]) -> ! {
+    // 非 GUI 进程也要按设置里的界面语言本地化 tr!/trf! 消息（含 install_result.message）。
+    i18n::set(settings::Settings::load_language());
     let caller = config::env_nonempty("DSH_LAUNCH_CONSOLE_INSTANCE");
     let outcome = control::call(args, caller.as_deref());
     let (text, code) = match &outcome.result {
@@ -107,11 +110,7 @@ fn render_human(cmd: Option<&Command>, data: &Value) -> String {
                     let name = it.get("name").and_then(|x| x.as_str()).unwrap_or("");
                     let port = it.get("port").and_then(|x| x.as_u64()).unwrap_or(0);
                     let profile = it.get("profile").and_then(|x| x.as_str()).unwrap_or("");
-                    let version = it.get("version").and_then(|x| x.as_str());
-                    let version = match version {
-                        Some(v) if !v.is_empty() => v.to_string(),
-                        _ => "global".to_string(),
-                    };
+                    let version = item_version_label(it);
                     let state = it.get("state").and_then(|x| x.as_str()).unwrap_or("");
                     out.push_str(&format!(
                         "{:10} {:>20}  {:5}  {:7} {:12} {}\n",
@@ -138,7 +137,7 @@ fn render_human(cmd: Option<&Command>, data: &Value) -> String {
                 data.get("name").and_then(|x| x.as_str()).unwrap_or(""),
                 data.get("port").and_then(|x| x.as_u64()).unwrap_or(0),
                 data.get("profile").and_then(|x| x.as_str()).unwrap_or(""),
-                data.get("version").and_then(|x| x.as_str()).unwrap_or("global"),
+                item_version_label(data),
                 data.get("state").and_then(|x| x.as_str()).unwrap_or(""),
                 data.get("url").and_then(|x| x.as_str()).unwrap_or(""),
                 data.get("ephemeral").and_then(|x| x.as_bool()).unwrap_or(false),
@@ -146,16 +145,37 @@ fn render_human(cmd: Option<&Command>, data: &Value) -> String {
             )
         }
         Command::Create { .. } => format!(
-            "已创建实例 {}（{}），端口 {}",
+            "已创建实例 {}（{}），端口 {}，DSH：{}",
             data.get("id").and_then(|x| x.as_str()).unwrap_or(""),
             data.get("name").and_then(|x| x.as_str()).unwrap_or(""),
             data.get("port").and_then(|x| x.as_u64()).unwrap_or(0),
+            item_version_label(data),
         ),
         Command::Update { .. } => format!(
-            "已更新实例 {}（{}）",
+            "已更新实例 {}（{}），DSH：{}",
             data.get("id").and_then(|x| x.as_str()).unwrap_or(""),
             data.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+            item_version_label(data),
         ),
+        Command::Install { .. } => {
+            let version = data
+                .pointer("/install_result/version")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let msg = data
+                .pointer("/install_result/message")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            format!(
+                "已安装实例 {}（{}）的 DSH {}；当前版本：{}；状态：{}\n{}",
+                data.get("id").and_then(|x| x.as_str()).unwrap_or(""),
+                data.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+                version,
+                item_version_label(data),
+                data.get("state").and_then(|x| x.as_str()).unwrap_or(""),
+                msg,
+            )
+        }
         Command::Delete { .. } => {
             let ids = data
                 .get("deleted")
@@ -209,3 +229,27 @@ fn render_human(cmd: Option<&Command>, data: &Value) -> String {
     }
 }
 
+/// CLI 人类可读的版本/安装状态标签（三态；兼容没有 dsh_install 的旧数据）。
+fn item_version_label(data: &Value) -> String {
+    if let Some(source) = data
+        .get("dsh_install")
+        .and_then(|x| x.get("source"))
+        .and_then(|x| x.as_str())
+    {
+        return match source {
+            "none" => "未安装".to_string(),
+            "global" => "global".to_string(),
+            "managed" => data
+                .pointer("/dsh_install/version")
+                .and_then(|x| x.as_str())
+                .or_else(|| data.get("version").and_then(|x| x.as_str()))
+                .unwrap_or("")
+                .to_string(),
+            _ => source.to_string(),
+        };
+    }
+    match data.get("version").and_then(|x| x.as_str()) {
+        Some(v) if !v.is_empty() => v.to_string(),
+        _ => "global".to_string(),
+    }
+}

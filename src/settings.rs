@@ -1,6 +1,7 @@
 //! 持久化设置。
 
 use serde::{Deserialize, Serialize};
+use schemars::JsonSchema;
 
 use crate::config;
 use crate::i18n::Lang;
@@ -45,6 +46,77 @@ impl Default for ThemeMode {
 /// 各有各的 DSH_HOME，与全局、以及彼此之间完全隔离。
 pub const GLOBAL_ID: &str = "global";
 
+/// 实例的 MCP 模式：关闭（子实例默认）、只读自动注册、允许写入自动注册。
+///
+/// 选中 `ReadOnly` / `Write` 即表示授权自动注册，不再有额外的人工确认；
+/// 权限只作用于该实例自己的 DSH_HOME + Profile，写入工具仍绑定调用者实例身份。
+/// 全局实例固定为 `Write`（见 [`InstanceConfig::mcp_mode`] 与 [`Settings::normalize_global`]）。
+/// 全局实例不能设为 `Off` / `ReadOnly`，子实例保持三态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum McpMode {
+    /// 不注册 MCP（默认）。
+    #[default]
+    Off,
+    /// 只读 MCP 自动注册。
+    ReadOnly,
+    /// 写入 MCP 自动注册。
+    Write,
+}
+
+impl McpMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::ReadOnly => "read_only",
+            Self::Write => "write",
+        }
+    }
+
+    /// 解析 `off` / `read_only` / `write`（不区分首尾空白）。
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "off" => Some(Self::Off),
+            "read_only" => Some(Self::ReadOnly),
+            "write" => Some(Self::Write),
+            _ => None,
+        }
+    }
+
+    pub fn is_off(self) -> bool {
+        matches!(self, Self::Off)
+    }
+}
+
+/// 实例的 DSH 安装来源（0.5.1 的 W56 三态语义）。
+///
+/// - `None`：明确**不安装** DSH。该实例没有可用的 DSH，不能启动，也不会回落到全局安装。
+/// - `Global`：使用全局安装的那一份（兼容旧设置里 `version == ""` 的语义；全局实例固定为此）。
+/// - `Managed { version }`：使用该实例自管目录 `instances/<id>/versions/<version>` 里的那一份。
+///
+/// 持久化 JSON 形如 `{"source":"none"}` /
+/// `{"source":"global"}` / `{"source":"managed","version":"0.3.0"}`，三态可明确区分。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum DshInstallState {
+    None,
+    Global,
+    Managed { version: String },
+}
+
+impl DshInstallState {
+    pub fn managed_version(&self) -> Option<&str> {
+        match self {
+            Self::Managed { version } => Some(version.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
 /// 一个 DSH 实例的配置（不含运行时状态——那是 app 里的事）。
 ///
 /// 多实例的核心就是这份结构：每个实例有自己的端口、profile 与 DSH 主目录，
@@ -57,15 +129,24 @@ pub const GLOBAL_ID: &str = "global";
 /// 所以由 [`InstanceConfig::is_global`] 判定，并且每次 [`Settings::normalize_global`]
 /// 都会把这几个字段掰回去——否则手工编辑设置文件就能做出一个"名字叫全局、
 /// 实际跑别的版本"的实例，把"全局"这个词的含义搞乱。
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "InstanceConfigWire", into = "InstanceConfigWire")]
 pub struct InstanceConfig {
     /// 稳定 id：用来定 DSH_HOME 与日志文件名，创建后不再变
     pub id: String,
     /// 界面上显示的名字（可改；全局实例固定为「全局实例」）
     pub name: String,
-    /// DSH 版本；空串 = 用全局安装那一份
+    /// 旧版兼容镜像字段：Managed 时等于版本号，None/Global 时为空串。
+    /// 三态语义以 [`InstanceConfig::dsh_install`] / [`InstanceConfig::install_state`] 为准，
+    /// 不再用空串区分「用全局」和「不安装」；读写设置时总会同步并写成显式三态。
     #[serde(default)]
     pub version: String,
+    /// 显式安装来源（三态）。
+    ///
+    /// `Some(None)` 明确表示「不安装」。`None` 是旧设置兼容/旧构造方式的推断入口：
+    /// `version` 为空按旧语义视作 `Global`，非空视作 `Managed { version }`。
+    /// 通过 [`InstanceConfig::set_install_state`] 修改；持久化时总会写成显式的三态对象。
+    pub dsh_install: Option<DshInstallState>,
     /// 监听端口
     pub port: u16,
     /// 这个实例用哪个 profile
@@ -81,6 +162,10 @@ pub struct InstanceConfig {
     /// 自定义 DSH_HOME（留空则按 `own_home` 自动决定）
     #[serde(default)]
     pub home: String,
+    /// MCP 模式。`None` 仅出现在 0.5.0 及更早的设置文件里：
+    /// 加载时归一化为 `Some(...)`——全局实例固定允许写入并自动注册，子实例默认关闭。
+    #[serde(default)]
+    pub mcp: Option<McpMode>,
     /// 父实例 id：只记录「谁拉起的我」，不构成管理层级——
     /// 所有实例都是同一个扁平注册表里的对等节点。
     #[serde(default)]
@@ -96,6 +181,120 @@ pub struct InstanceConfig {
     pub ttl_secs: u64,
 }
 
+impl Default for InstanceConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            version: String::new(),
+            dsh_install: None,
+            port: 0,
+            profile: String::new(),
+            own_home: false,
+            home: String::new(),
+            mcp: None,
+            parent_id: None,
+            ephemeral: false,
+            created_at: 0,
+            ttl_secs: 0,
+        }
+    }
+}
+
+/// 线格式镜像：读取旧设置（没有 `dsh_install` 字段）时按旧 `version` 语义推断；
+/// 写出时 [`From<InstanceConfig> for InstanceConfigWire`] 总会带上显式三态。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InstanceConfigWire {
+    id: String,
+    name: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dsh_install: Option<DshInstallState>,
+    port: u16,
+    #[serde(default)]
+    profile: String,
+    #[serde(default = "default_true")]
+    own_home: bool,
+    #[serde(default)]
+    home: String,
+    #[serde(default)]
+    mcp: Option<McpMode>,
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    ephemeral: bool,
+    #[serde(default)]
+    created_at: u64,
+    #[serde(default)]
+    ttl_secs: u64,
+}
+
+impl From<InstanceConfigWire> for InstanceConfig {
+    fn from(w: InstanceConfigWire) -> Self {
+        let mut cfg = InstanceConfig {
+            id: w.id,
+            name: w.name,
+            version: w.version,
+            dsh_install: None,
+            port: w.port,
+            profile: w.profile,
+            own_home: w.own_home,
+            home: w.home,
+            mcp: w.mcp,
+            parent_id: w.parent_id,
+            ephemeral: w.ephemeral,
+            created_at: w.created_at,
+            ttl_secs: w.ttl_secs,
+        };
+        // 全局实例的 MCP 固定为允许写入；即使旧设置/外部 JSON 里写的是 off、
+        // read_only 或缺失，反序列化后的有效配置也直接归一化。
+        if cfg.is_global() {
+            cfg.mcp = Some(McpMode::Write);
+        }
+        match w.dsh_install {
+            // 唯一需要显式保留在内存里的状态：否则空 version 会被旧语义推断为 Global。
+            Some(DshInstallState::None) => {
+                cfg.version.clear();
+                cfg.dsh_install = Some(DshInstallState::None);
+            }
+            // Global / Managed 可由 version 无歧义推出，内存里沿用旧的 None 表示
+            // （这样既有直接给 version 赋值的旧代码/测试仍能正确工作）。
+            Some(DshInstallState::Global) => cfg.set_install_state(DshInstallState::Global),
+            Some(DshInstallState::Managed { version }) => {
+                cfg.set_install_state(DshInstallState::Managed { version })
+            }
+            None => {} // 旧设置：空 version = Global，非空 = Managed
+        }
+        cfg
+    }
+}
+
+impl From<InstanceConfig> for InstanceConfigWire {
+    fn from(cfg: InstanceConfig) -> Self {
+        // 持久化时永远写出显式三态（包括由旧字面量推断出的 Global / Managed）。
+        let is_global = cfg.id == GLOBAL_ID;
+        let state = cfg.install_state();
+        let version = state.managed_version().unwrap_or("").to_string();
+        InstanceConfigWire {
+            id: cfg.id,
+            name: cfg.name,
+            version,
+            dsh_install: Some(state),
+            port: cfg.port,
+            profile: cfg.profile,
+            own_home: cfg.own_home,
+            home: cfg.home,
+            // 持久化/镜像同样强制全局实例为允许写入，不能把旧的 off/read_only 写回文件。
+            mcp: if is_global { Some(McpMode::Write) } else { cfg.mcp },
+            parent_id: cfg.parent_id,
+            ephemeral: cfg.ephemeral,
+            created_at: cfg.created_at,
+            ttl_secs: cfg.ttl_secs,
+        }
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -106,18 +305,83 @@ impl InstanceConfig {
         self.id == GLOBAL_ID
     }
 
+    /// 当前有效的安装三态。`dsh_install == None` 时按旧语义从 `version` 推断：
+    /// 空 = Global，非空 = Managed(version)。
+    pub fn install_state(&self) -> DshInstallState {
+        match &self.dsh_install {
+            Some(s) => s.clone(),
+            None => {
+                let v = self.version.trim();
+                if v.is_empty() {
+                    DshInstallState::Global
+                } else {
+                    DshInstallState::Managed { version: v.to_string() }
+                }
+            }
+        }
+    }
+
+    /// 是否明确处于「不安装 DSH」状态。
+    pub fn is_uninstalled(&self) -> bool {
+        self.install_state().is_none()
+    }
+
+    /// 设置显式安装状态，并保持旧 `version` 镜像字段一致。
+    pub fn set_install_state(&mut self, state: DshInstallState) {
+        match state {
+            DshInstallState::None => {
+                self.version.clear();
+                self.dsh_install = Some(DshInstallState::None);
+            }
+            DshInstallState::Global => {
+                self.version.clear();
+                self.dsh_install = None;
+            }
+            DshInstallState::Managed { version } => {
+                self.version = version.trim().to_string();
+                self.dsh_install = None;
+            }
+        }
+    }
+
+    pub fn set_install_none(&mut self) {
+        self.set_install_state(DshInstallState::None);
+    }
+
+    pub fn set_install_global(&mut self) {
+        self.set_install_state(DshInstallState::Global);
+    }
+
+    pub fn set_managed_version(&mut self, version: impl Into<String>) {
+        self.set_install_state(DshInstallState::Managed { version: version.into() });
+    }
+
     /// 这个实例实际用的 DSH_HOME。
     ///
     /// 优先级：显式填的 `home` > 独立 home（按 id 派生） > 全局 `~/.dsh`。
     pub fn resolved_home(&self) -> std::path::PathBuf {
         let custom = self.home.trim();
         if !custom.is_empty() {
-            return std::path::PathBuf::from(custom);
+            return config::normalized_home_path(std::path::Path::new(custom));
         }
         if self.own_home {
-            config::instance_home_dir(&self.id)
+            config::normalized_home_path(&config::instance_home_dir(&self.id))
         } else {
-            config::dsh_home()
+            config::normalized_home_path(&config::dsh_home())
+        }
+    }
+
+    /// 是否显式自定义了 DSH_HOME。
+    pub fn has_custom_home(&self) -> bool {
+        !self.home.trim().is_empty()
+    }
+
+    /// 当前 MCP 模式：全局实例固定允许写入；子实例默认关闭（读取旧设置时缺失按关闭）。
+    pub fn mcp_mode(&self) -> McpMode {
+        if self.is_global() {
+            McpMode::Write
+        } else {
+            self.mcp.unwrap_or(McpMode::Off)
         }
     }
 
@@ -206,6 +470,17 @@ fn copy_tree(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()
 }
 
 impl Settings {
+    /// 轻量读取当前界面语言（供 CLI/MCP 等非 GUI 进程在输出本地化消息前设置 i18n）。
+    /// 只读设置文件，不触发迁移/归一化；缺失或损坏时与 `load()` 一样回退系统语言。
+    pub fn load_language() -> Lang {
+        match std::fs::read_to_string(config::settings_file()) {
+            Ok(txt) => serde_json::from_str::<Settings>(&txt)
+                .map(|s| s.language)
+                .unwrap_or_else(|_| Lang::from_system()),
+            Err(_) => Lang::from_system(),
+        }
+    }
+
     /// 读取设置。优先级：环境变量 > settings.json > 默认值。
     ///
     /// `DSH_LAUNCH_CONSOLE_URL` 连界面一起覆盖（不只是自检）：这样可以用
@@ -226,6 +501,7 @@ impl Settings {
         }
         s.migrate_instances();
         s.normalize_global();
+        s.normalize_mcp_modes();
         s.dedupe_instance_names();
         // 存储布局迁移放在最后：它要按最终确定下来的实例列表去搬文件
         s.migrate_storage_layout();
@@ -329,11 +605,13 @@ impl Settings {
             name: tr!("全局实例").to_string(),
             // 空版本 = 用全局安装那一份；这正是"全局实例"的定义
             version: String::new(),
+            dsh_install: None,
             port,
             profile: profile.to_string(),
             // 用默认安装目录 ~/.dsh，不另开一份
             own_home: false,
             home: String::new(),
+            mcp: Some(McpMode::Write),
             ..Default::default()
         }
     }
@@ -381,13 +659,184 @@ impl Settings {
             if !i.is_global() {
                 continue;
             }
-            i.version.clear();
+            i.set_install_global();
             i.own_home = false;
             i.home.clear();
+            // 全局实例固定允许写入 MCP；旧设置里的 off/read_only/缺失都在加载时修复。
+            i.mcp = Some(McpMode::Write);
             if i.name != fixed_name {
                 i.name = fixed_name.clone();
             }
         }
+    }
+
+    /// 归一化 MCP 模式：全局实例无论旧值是什么都强制为允许写入（启动时自动注册）；
+    /// 子实例只补齐 0.5.0 设置里缺失的值为关闭，显式保存过的 off/只读/写入保持不变。
+    pub fn normalize_mcp_modes(&mut self) {
+        for i in &mut self.instances {
+            if i.is_global() {
+                i.mcp = Some(McpMode::Write);
+            } else if i.mcp.is_none() {
+                i.mcp = Some(McpMode::Off);
+            }
+        }
+    }
+
+    /// 校验 Profile 名：只能包含字母、数字、连字符和下划线（另允许 `.`，
+    /// 但不能以 `.` 开头/结尾，避免路径语义）。返回 trim 后的名字。
+    pub fn validate_profile_name(profile: &str) -> Result<String, String> {
+        let p = profile.trim();
+        if p.is_empty() {
+            return Err(tr!("Profile 不能为空").to_string());
+        }
+        if p.chars().count() > 48 {
+            return Err(tr!("Profile 最长 48 个字符").to_string());
+        }
+        if p.starts_with('.') || p.ends_with('.') || p == "." || p == ".." {
+            return Err(tr!("Profile 只能包含字母、数字、连字符、下划线和 ASCII 点号 .（点号不能在开头或结尾）").to_string());
+        }
+        if !p
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(tr!("Profile 只能包含字母、数字、连字符、下划线和 ASCII 点号 .（点号不能在开头或结尾）").to_string());
+        }
+        let upper = p.to_ascii_uppercase();
+        let reserved = matches!(
+            upper.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL"
+        ) || (upper.len() == 4
+            && (upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.as_bytes()[3].is_ascii_digit());
+        if reserved {
+            return Err(tr!("Profile 名与系统保留名冲突").to_string());
+        }
+        Ok(p.to_string())
+    }
+
+    /// 在同一规范化 DSH_HOME 下找使用 `profile` 的其它实例（大小写不敏感）。
+    pub fn profile_conflict(
+        &self,
+        home: &std::path::Path,
+        profile: &str,
+        except_id: Option<&str>,
+    ) -> Option<&InstanceConfig> {
+        let key = config::normalized_home_key(home);
+        let p = profile.trim().to_lowercase();
+        self.instances.iter().find(|i| {
+            Some(i.id.as_str()) != except_id
+                && i.profile_or_default().trim().to_lowercase() == p
+                && config::normalized_home_key(&i.resolved_home()) == key
+        })
+    }
+
+    /// 找使用该规范化 DSH_HOME 的其它实例（不同实例不得共享 HOME）。
+    pub fn home_conflict(
+        &self,
+        home: &std::path::Path,
+        except_id: Option<&str>,
+    ) -> Option<&InstanceConfig> {
+        let key = config::normalized_home_key(home);
+        self.instances.iter().find(|i| {
+            Some(i.id.as_str()) != except_id && config::normalized_home_key(&i.resolved_home()) == key
+        })
+    }
+
+    /// 校验「同一 DSH_HOME 下 Profile 唯一」并返回 trim 后的 Profile。
+    pub fn validate_profile_for_home(
+        &self,
+        home: &std::path::Path,
+        profile: &str,
+        except_id: Option<&str>,
+    ) -> Result<String, String> {
+        let p = Self::validate_profile_name(profile)?;
+        if let Some(other) = self.profile_conflict(home, &p, except_id) {
+            if other.is_global() {
+                return Err(format!(
+                    "{}「{}」",
+                    tr!("不能使用全局实例的 Profile"),
+                    p
+                ));
+            }
+            return Err(format!(
+                "{}：{}",
+                tr!("同一 DSH_HOME 下已有实例使用这个 Profile"),
+                other.name
+            ));
+        }
+        Ok(p)
+    }
+
+    /// 校验 DSH_HOME 是否与其它实例冲突（规范化后比较，含全局实例）。
+    pub fn validate_home_for_instance(
+        &self,
+        home: &std::path::Path,
+        except_id: Option<&str>,
+    ) -> Result<(), String> {
+        if let Some(other) = self.home_conflict(home, except_id) {
+            return Err(format!(
+                "{}（实例「{}」）",
+                tr!("该 DSH_HOME 已被其它实例使用"),
+                other.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// 自动生成同一 DSH_HOME 下唯一、且不占用已有 Profile 目录的 Profile 名。
+    /// 默认从 `lc-<id>` 起，冲突时追加 `-2`、`-3`…。
+    pub fn suggest_unique_profile(
+        &self,
+        home: &std::path::Path,
+        base: &str,
+        except_id: Option<&str>,
+    ) -> String {
+        let mut base = Self::validate_profile_name(base).unwrap_or_else(|_| "lc-profile".to_string());
+        if base.len() > 40 {
+            base.truncate(40);
+        }
+        let home_key = config::normalized_home_key(home);
+        let disk_taken = |name: &str| -> bool {
+            let dir = home.join("profiles");
+            // Windows 大小写不敏感：直接 read_dir 比对，避免依赖文件系统是否区分大小写。
+            match std::fs::read_dir(&dir) {
+                Ok(rd) => rd.flatten().any(|e| {
+                    e.file_name().to_string_lossy().to_lowercase() == name.to_lowercase()
+                }),
+                Err(_) => false,
+            }
+        };
+        let instance_taken = |name: &str| -> bool {
+            let lower = name.to_lowercase();
+            self.instances.iter().any(|i| {
+                Some(i.id.as_str()) != except_id
+                    && i.profile_or_default().trim().to_lowercase() == lower
+                    && config::normalized_home_key(&i.resolved_home()) == home_key
+            })
+        };
+        let mut n = 1usize;
+        loop {
+            let candidate = if n == 1 { base.clone() } else { format!("{}-{}", base, n) };
+            if !instance_taken(&candidate) && !disk_taken(&candidate) {
+                return candidate;
+            }
+            n += 1;
+            if n > 9999 {
+                return format!("{}-{}", base, std::process::id());
+            }
+        }
+    }
+
+    /// 旧配置是否与其它实例共用 HOME（或共用同一 HOME 下的 Profile）：
+    /// 命中时返回对方实例名。这是「遗留共享环境」的判定依据。
+    pub fn shared_environment_with(&self, instance: &InstanceConfig) -> Option<String> {
+        let key = config::normalized_home_key(&instance.resolved_home());
+        self.instances
+            .iter()
+            .find(|i| {
+                i.id != instance.id && config::normalized_home_key(&i.resolved_home()) == key
+            })
+            .map(|i| i.name.clone())
     }
 
     /// 实例名规范：trim 后 1~40 个字符、不能含控制字符与换行。
@@ -486,8 +935,20 @@ impl Settings {
             .collect()
     }
 
-    /// `child` 是不是 `ancestor` 的后代（用于 CLI 的删除权限）。
+    /// `child` 是不是 `ancestor` 的后代（用于管理权限判定）。
+    ///
+    /// 全局实例是所有**存在且非全局**实例的母实例（不论 `parent_id`）；它不是任何
+    /// 非全局实例的后代。非全局调用者仍只能沿自己的 `parent_id` 链管理后代。
     pub fn is_descendant_of(&self, child: &str, ancestor: &str) -> bool {
+        let Some(child_cfg) = self.instances.iter().find(|i| i.id == child) else {
+            return false;
+        };
+        if child_cfg.is_global() {
+            return false;
+        }
+        if ancestor == GLOBAL_ID {
+            return true;
+        }
         let mut cur = child.to_string();
         let mut guard = 0;
         loop {
@@ -631,14 +1092,21 @@ impl Settings {
         while !id_free(&format!("inst{}", n)) {
             n += 1;
         }
+        let id = format!("inst{}", n);
+        // 子实例默认使用启动器为该实例分配的独立 DSH_HOME（instances/<id>/home），
+        // 不再继承全局 Profile，也不与全局实例或其它实例共享 HOME；
+        // Profile 自动生成一个该 HOME 下唯一的名字。
+        let home = config::instance_home_dir(&id);
+        let profile = self.suggest_unique_profile(&home, &format!("lc-{}", id), None);
         InstanceConfig {
-            id: format!("inst{}", n),
+            id,
             name,
             version,
             port: self.suggest_port(),
-            profile: self.profile.clone(),
+            profile,
             own_home: true,
             home: String::new(),
+            mcp: Some(McpMode::Off),
             ..Default::default()
         }
     }
@@ -666,6 +1134,7 @@ impl Settings {
         if let Some(g) = self.instances.iter_mut().find(|i| i.is_global()) {
             g.port = port;
             g.profile = profile;
+            g.mcp = Some(McpMode::Write);
         }
     }
 }
@@ -741,6 +1210,7 @@ mod tests {
             profile: "web".into(),
             own_home: true,
             home: r"D:\somewhere-else".into(),
+            mcp: Some(McpMode::ReadOnly),
             ..Default::default()
         }];
         s.normalize_global();
@@ -750,6 +1220,7 @@ mod tests {
         assert_eq!(g.resolved_home(), config::dsh_home());
         assert_ne!(g.name, "我改的名字", "名字是固定的");
         assert_eq!(g.port, 3080, "端口是实例自己的事，不动它");
+        assert_eq!(g.mcp, Some(McpMode::Write), "全局实例 MCP 固定为允许写入");
     }
 
     /// 归一化不能误伤普通实例
@@ -918,6 +1389,7 @@ mod tests {
 
     #[test]
     fn dedupe_names_case_insensitive_and_global_reserved() {
+        let _lang = crate::i18n::test_language(crate::i18n::Lang::Zh);
         let mut s = Settings::default();
         s.instances = vec![
             Settings::global_instance(3080, "web"),
@@ -962,6 +1434,14 @@ mod tests {
         assert_eq!(s.depth_of("inst4"), 2);
         assert!(s.is_descendant_of("inst4", "inst2"));
         assert!(!s.is_descendant_of("inst2", "inst4"));
+        // 全局实例是所有存在且非全局实例的母实例（不管 parent_id 是否有记录）。
+        assert!(s.is_descendant_of("inst2", GLOBAL_ID));
+        assert!(s.is_descendant_of("inst3", GLOBAL_ID));
+        assert!(s.is_descendant_of("inst4", GLOBAL_ID));
+        assert!(!s.is_descendant_of(GLOBAL_ID, "inst2"));
+        assert!(!s.is_descendant_of(GLOBAL_ID, GLOBAL_ID));
+        assert!(!s.is_descendant_of("no-such-instance", GLOBAL_ID));
+        assert!(!s.is_descendant_of("inst2", "inst2"));
         assert_eq!(s.children_of("inst2"), vec!["inst3"]);
     }
 
@@ -974,5 +1454,261 @@ mod tests {
         s.sync_global_instance_mirror();
         assert_eq!(s.instances[0].port, 3999);
         assert_eq!(s.instances[0].profile, "tui");
+    }
+
+    #[test]
+    fn global_mcp_is_fixed_write_and_legacy_modes_normalize() {
+        let child = InstanceConfig { id: "inst2".into(), name: "c".into(), ..Default::default() };
+        assert_eq!(child.mcp, None);
+        assert_eq!(child.mcp_mode(), McpMode::Off, "旧子实例默认关闭");
+        let global = Settings::global_instance(3080, "web");
+        assert_eq!(global.mcp, Some(McpMode::Write));
+        assert_eq!(global.mcp_mode(), McpMode::Write, "全局实例固定允许写入");
+
+        // 无论内存/旧设置里存的是什么，全局 mcp_mode 与归一化都只能是 Write；
+        // 子实例显式三态保持不变、缺失仍补 Off。
+        for raw in [None, Some(McpMode::Off), Some(McpMode::ReadOnly), Some(McpMode::Write)] {
+            let mut g = Settings::global_instance(3080, "web");
+            g.mcp = raw;
+            assert_eq!(g.mcp_mode(), McpMode::Write, "raw={raw:?}");
+            for mode in [McpMode::Off, McpMode::ReadOnly, McpMode::Write] {
+                let mut c = child.clone();
+                c.mcp = Some(mode);
+                let mut s = Settings::default();
+                s.instances = vec![g.clone(), c.clone()];
+                s.normalize_mcp_modes();
+                assert_eq!(s.instances[0].mcp, Some(McpMode::Write), "raw={raw:?}");
+                assert_eq!(s.instances[1].mcp, Some(mode), "子实例三态必须保持");
+                let mut s2 = Settings::default();
+                s2.instances = vec![g.clone(), c];
+                s2.normalize_global();
+                assert_eq!(s2.instances[0].mcp, Some(McpMode::Write), "raw={raw:?}");
+            }
+        }
+        let mut s2 = Settings::default();
+        s2.instances = vec![
+            Settings::global_instance(3080, "web"),
+            InstanceConfig { id: "inst2".into(), ..Default::default() },
+        ];
+        s2.instances[0].mcp = None;
+        s2.normalize_mcp_modes();
+        assert_eq!(s2.instances[0].mcp, Some(McpMode::Write));
+        assert_eq!(s2.instances[1].mcp, Some(McpMode::Off));
+
+        // 旧 JSON 的全局 mcp（缺失 / off / read_only / write）加载后都归一化为 Write，
+        // 并且重新序列化也始终写出 write（含直接序列化单个全局实例）。
+        for raw in [None, Some("off"), Some("read_only"), Some("write")] {
+            let mut g = serde_json::json!({
+                "id": "global", "name": "全局实例", "version": "", "port": 3080,
+                "profile": "web", "own_home": false, "home": ""
+            });
+            if let Some(m) = raw {
+                g["mcp"] = serde_json::json!(m);
+            }
+            let old = serde_json::json!({
+                "url": "http://127.0.0.1:3080", "profile": "web",
+                "close_action": "tray", "auto_open_browser": true,
+                "instances": [g]
+            });
+            let mut s: Settings = serde_json::from_str(&old.to_string()).unwrap();
+            assert_eq!(s.instances[0].mcp_mode(), McpMode::Write, "旧设置 raw={raw:?}");
+            assert_eq!(s.instances[0].mcp, Some(McpMode::Write));
+            s.normalize_mcp_modes();
+            assert_eq!(s.instances[0].mcp, Some(McpMode::Write));
+            let v = serde_json::to_value(&s).unwrap();
+            assert_eq!(v["instances"][0]["mcp"], "write", "持久化必须写回 write");
+        }
+        let mut raw_global = Settings::global_instance(3080, "web");
+        raw_global.mcp = Some(McpMode::ReadOnly);
+        let direct = serde_json::to_value(&raw_global).unwrap();
+        assert_eq!(direct["mcp"], "write", "直接序列化全局实例也必须写 write");
+
+        assert_eq!(McpMode::parse("read_only"), Some(McpMode::ReadOnly));
+        assert_eq!(McpMode::parse("write"), Some(McpMode::Write));
+        assert_eq!(McpMode::parse("off"), Some(McpMode::Off));
+        assert_eq!(McpMode::parse("bogus"), None);
+    }
+
+    #[test]
+    fn new_child_defaults_to_independent_home_unique_profile_and_mcp_off() {
+        let mut s = Settings::default();
+        s.profile = "web".into();
+        s.instances = vec![Settings::global_instance(3080, "web")];
+        let c1 = s.new_instance("first".into(), String::new(), |_| true);
+        assert_eq!(c1.id, "inst2");
+        assert!(c1.own_home, "子实例默认使用独立自管 HOME");
+        assert!(c1.home.is_empty());
+        assert_eq!(
+            config::normalized_home_key(&c1.resolved_home()),
+            config::normalized_home_key(&config::instance_home_dir("inst2"))
+        );
+        assert_ne!(
+            config::normalized_home_key(&c1.resolved_home()),
+            config::normalized_home_key(&config::dsh_home()),
+            "子实例默认 HOME 不能是全局 ~/.dsh"
+        );
+        assert!(c1.profile.starts_with("lc-inst2"), "{}", c1.profile);
+        assert_ne!(c1.profile, "web", "不再继承全局 Profile");
+        assert_eq!(c1.mcp_mode(), McpMode::Off);
+        assert!(Settings::validate_profile_name(&c1.profile).is_ok());
+        s.instances.push(c1.clone());
+        let c2 = s.new_instance("second".into(), String::new(), |_| true);
+        assert_eq!(c2.id, "inst3");
+        assert_ne!(c2.profile, c1.profile);
+        assert_ne!(
+            config::normalized_home_key(&c2.resolved_home()),
+            config::normalized_home_key(&c1.resolved_home())
+        );
+    }
+
+    #[test]
+    fn profile_and_home_uniqueness_and_legacy_shared_detection() {
+        let root = config::data_dir().join(format!(
+            "dsh-lc-settings-051-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let home_a = root.join("home-a");
+        let home_b = root.join("home-b");
+        std::fs::create_dir_all(home_a.join("profiles")).unwrap();
+        std::fs::create_dir_all(home_b.join("profiles")).unwrap();
+        let mut a = InstanceConfig {
+            id: "inst2".into(),
+            name: "a".into(),
+            profile: "alpha".into(),
+            own_home: false,
+            home: home_a.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let mut b = InstanceConfig {
+            id: "inst3".into(),
+            name: "b".into(),
+            profile: "beta".into(),
+            own_home: false,
+            home: home_b.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let mut s = Settings::default();
+        let mut global = Settings::global_instance(3080, "web");
+        // 用自定义 home 模拟测试用的全局实例，避免依赖真实 ~/.dsh 的磁盘状态。
+        global.home = home_a.join("global").to_string_lossy().to_string();
+        s.instances = vec![global.clone(), a.clone(), b.clone()];
+        // 同一 HOME 下 Profile 不能重复；不同 HOME 可以有同名 Profile。
+        a.profile = "shared-name".into();
+        b.profile = "shared-name".into();
+        s.instances[1] = a.clone();
+        s.instances[2] = b.clone();
+        assert!(s.validate_profile_for_home(&home_a, "shared-name", Some("inst3")).is_err());
+        assert!(s.validate_profile_for_home(&home_b, "shared-name", Some("inst2")).is_err());
+        assert!(s.validate_profile_for_home(&home_b, "shared-name", Some("inst3")).is_ok());
+        // 不同实例不得共享 HOME（含全局实例）；大小写/分隔符变体经规范化后也算冲突。
+        assert!(s.validate_home_for_instance(&home_a, Some("inst3")).is_err());
+        #[cfg(windows)]
+        {
+            let upper = std::path::PathBuf::from(home_a.to_string_lossy().to_uppercase());
+            assert!(s.validate_home_for_instance(&upper, Some("inst3")).is_err());
+        }
+        assert!(s.validate_home_for_instance(&root.join("home-c"), Some("inst3")).is_ok());
+        // 旧的共用 HOME 配置 → 遗留共享环境（双方都命中）。
+        let mut legacy = a.clone();
+        legacy.id = "inst4".into();
+        legacy.profile = "other".into();
+        legacy.home = home_a.to_string_lossy().to_string();
+        let mut s2 = s.clone();
+        s2.instances.push(legacy.clone());
+        assert!(s2.shared_environment_with(&legacy).is_some());
+        assert!(s2.shared_environment_with(&a).is_some());
+        assert!(s2.shared_environment_with(&b).is_none(), "不同 HOME 不算共享");
+        // 自动生成的 Profile 要避开同 HOME 已占用的名字。
+        let suggested = s.suggest_unique_profile(&home_a, "shared-name", None);
+        assert_ne!(suggested, "shared-name");
+        // 清理。
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_state_legacy_settings_infer_and_serialize_explicit_three_states() {
+        // 旧文件没有 dsh_install：空 version = 全局，非空 = managed；全局实例固定。
+        let old = r#"{
+          "url": "http://127.0.0.1:3080",
+          "profile": "web",
+          "close_action": "tray",
+          "auto_open_browser": true,
+          "instances": [
+            {"id":"global","name":"全局实例","version":"","port":3080,"profile":"web","own_home":false,"home":""},
+            {"id":"inst2","name":"old-managed","version":"0.3.0-rc.4","port":3081,"profile":"lc-inst2","own_home":true,"home":""},
+            {"id":"inst3","name":"old-global","version":"","port":3082,"profile":"lc-inst3","own_home":true,"home":""}
+          ]
+        }"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.instances[0].install_state(), DshInstallState::Global);
+        assert_eq!(
+            s.instances[1].install_state(),
+            DshInstallState::Managed { version: "0.3.0-rc.4".into() }
+        );
+        assert_eq!(s.instances[2].install_state(), DshInstallState::Global);
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["instances"][0]["dsh_install"]["source"], "global");
+        assert_eq!(v["instances"][1]["dsh_install"]["source"], "managed");
+        assert_eq!(v["instances"][1]["dsh_install"]["version"], "0.3.0-rc.4");
+        assert_eq!(v["instances"][2]["dsh_install"]["source"], "global");
+        assert_eq!(v["instances"][2]["dsh_install"].get("version"), None);
+
+        // 显式 none 读取后保持 None（不会按空 version 误判为全局），写出仍是 none。
+        let none_json = r#"{
+          "url": "http://127.0.0.1:3080",
+          "profile": "web",
+          "close_action": "tray",
+          "auto_open_browser": true,
+          "instances": [
+            {"id":"global","name":"全局实例","version":"","port":3080,"profile":"web","own_home":false,"home":"","dsh_install":{"source":"global"}},
+            {"id":"inst2","name":"none","version":"","port":3081,"profile":"lc-inst2","own_home":true,"home":"","dsh_install":{"source":"none"}}
+          ]
+        }"#;
+        let s2: Settings = serde_json::from_str(none_json).unwrap();
+        assert_eq!(s2.instances[0].install_state(), DshInstallState::Global);
+        assert_eq!(s2.instances[1].install_state(), DshInstallState::None);
+        assert!(s2.instances[1].version.is_empty());
+        let v2 = serde_json::to_value(&s2).unwrap();
+        assert_eq!(v2["instances"][1]["dsh_install"]["source"], "none");
+        assert_eq!(v2["instances"][1]["version"], "");
+        // 直接序列化单个实例（不经过 Settings::save）也是显式三态。
+        let direct = serde_json::to_value(&s2.instances[1]).unwrap();
+        assert_eq!(direct["dsh_install"], serde_json::json!({"source": "none"}));
+        let round: InstanceConfig = serde_json::from_value(direct).unwrap();
+        assert_eq!(round.install_state(), DshInstallState::None);
+    }
+
+    #[test]
+    fn install_state_setters_sync_version_mirror_and_global_is_fixed() {
+        let mut c = InstanceConfig { id: "inst2".into(), name: "c".into(), ..Default::default() };
+        assert_eq!(c.install_state(), DshInstallState::Global);
+        c.set_install_none();
+        assert_eq!(c.install_state(), DshInstallState::None);
+        assert!(c.version.is_empty());
+        c.set_managed_version("0.3.0-rc.4");
+        assert_eq!(c.version, "0.3.0-rc.4");
+        assert_eq!(
+            c.install_state(),
+            DshInstallState::Managed { version: "0.3.0-rc.4".into() }
+        );
+        c.set_install_global();
+        assert_eq!(c.install_state(), DshInstallState::Global);
+        assert!(c.version.is_empty());
+
+        // 全局实例即使被写成 none/managed，normalize_global 也固定回 Global。
+        let mut g = Settings::global_instance(3080, "web");
+        g.set_install_none();
+        assert_eq!(g.install_state(), DshInstallState::None);
+        let mut s = Settings::default();
+        s.instances = vec![g];
+        s.normalize_global();
+        assert_eq!(s.instances[0].install_state(), DshInstallState::Global);
+        assert!(s.instances[0].version.is_empty());
+        let v = serde_json::to_value(&s.instances[0]).unwrap();
+        assert_eq!(v["dsh_install"]["source"], "global");
     }
 }

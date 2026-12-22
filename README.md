@@ -6,16 +6,16 @@ DSH Launch Console 是 DeepSeek Harness（DSH）的桌面启动器。你可以�
 
 ## 让 Agent 管理 DSH 实例
 
-想试一项新配置，又不想打断当前工作？经你授权，Agent 可以创建一个使用独立端口和数据目录的临时实例，等服务就绪后验证配置，再停止并清理本次创建的实例。你能在桌面界面看到整个过程。
+想试一项新配置，又不想打断当前工作？经你授权，Agent 可以先创建一个**不安装 DSH** 的轻量独立实例，需要时再把指定版本装进实例自己的目录，启动就绪后验证配置，最后停止并清理本次创建的实例。你能在桌面界面看到整个过程。
 
-脚本可用 [CLI](docs/cli.md) 读取 JSON 结果。**0.5.0** 还提供 [MCP 工具](docs/mcp.md)：可在受支持的独立实例配置中启用注册，让 Agent 在实例内直接操作启动器，默认只读；写入操作须由你明确授权。也可以按文档手动接入第三方宿主。
+脚本和 Agent 可用 [CLI](docs/cli.md) 或 13 个 [MCP 工具](docs/mcp.md) 管理实例：`instance_create` 快速创建未安装 DSH 的独立子实例，需要时用 `instance_install` 安装指定版本；未安装时不会下载，也不会回落到全局安装。**全局实例固定为允许写入并自动注册 MCP**，作为母实例可让持有调用身份的 Agent 管理所有非全局子实例（安装、修改、启停、打开、删除）并查看或修改设置；其它子实例仍只能管理自己 `parent_id` 链上的后代，查看、等待等只读观察不受后代范围限制。手动接入的第三方宿主默认只读，写入需用户显式加 `--allow-write`。
 
 ## 安装与启动
 
 | 系统 | 安装方式 |
 | --- | --- |
-| Windows | 下载 `DSH_Launch_Console-Setup-0.5.0.exe`，双击安装，无需管理员权限。 |
-| Debian / Ubuntu（x86-64） | 下载 `.deb` 后，在下载目录运行 `sudo apt install ./dsh-launch-console_0.5.0_amd64.deb`。 |
+| Windows | 下载 `DSH_Launch_Console-Setup-0.5.1.exe`，双击安装，无需管理员权限。 |
+| Debian / Ubuntu（x86-64） | 下载 `.deb` 后，在下载目录运行 `sudo apt install ./dsh-launch-console_0.5.1_amd64.deb`。 |
 
 启动器不包含 DSH。请先准备 **Node.js 18 或更高版本和 npm**。
 
@@ -27,8 +27,8 @@ DSH Launch Console 是 DeepSeek Harness（DSH）的桌面启动器。你可以�
 
 ![DSH Launch Console 控制台](docs/01-console-overview.png)
 
-- **多实例**：点击「新建实例」，为不同项目配置端口、Profile 和独立数据目录。
-- **版本管理**：全局实例使用系统安装的 DSH；自建实例可以单独安装其他版本。
+- **多实例**：点击「新建实例」，为不同项目配置端口、Profile 和 DSH_HOME（默认使用启动器分配的独立路径，也可自定义；不同实例不共享 HOME）。
+- **版本管理**：全局实例使用系统安装的 DSH；自建实例可按需把指定版本安装到自己的目录，未安装时不会启动，也不会自动下载。
 - **界面设置**：可切换中文或英文、浅色或深色主题。Windows 支持最小化到系统托盘。
 
 > **删除前请备份。** 在界面删除实例时，会一并删除其所有下级实例及对应托管目录中的数据和自装版本。

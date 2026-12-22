@@ -12,11 +12,16 @@
 //! - 只读非敏感工具：`status`、`instance_list`、`instance_show`、`instance_wait`、
 //!   `settings_get`，任何启动形态都可用（返回值按工具白名单只留非敏感字段并脱敏，
 //!   不返回本机目录、凭据等敏感信息）。
-//! - 写/副作用工具：`instance_create`、`instance_update`、`instance_delete`、
-//!   `instance_start`、`instance_stop`、`instance_open`、`settings_set`，
+//! - 写/副作用工具：`instance_create`、`instance_update`、`instance_install`、
+//!   `instance_delete`、`instance_start`、`instance_stop`、`instance_open`、`settings_set`，
 //!   必须由宿主在启动时显式加 `--allow-write`；否则业务码 4 拒绝。
-//! - 已有受限 caller 不会被放宽：`caller` 原样传给共享控制核心（update/delete
-//!   只能改/删其后代，由 `control::execute` 最终校验）。
+//! - 全局实例的 MCP 模式固定为允许写入并自动注册，且是所有非全局实例的母实例：
+//!   作为调用者时（identity=global）可创建并管理任意非全局实例（update/install/delete/
+//!   start/stop/open 等，不论其 `parent_id`），但不能操作全局实例自身。
+//! - 非全局 caller 不会被放宽：`caller` 原样传给共享控制核心（update/install/delete/
+//!   start/stop/open 只能操作自己 `parent_id` 链上的后代，由 `control::execute` 最终校验）；
+//!   只读查看/等待（status/list/show/wait/settings_get）不受后代范围限制。无调用者身份、
+//!   仅以 `mcp --allow-write` 启动的第三方宿主对应用户级操作，不受后代范围限制。
 //! - `caller` 存在但在当前设置里已失效时，写工具分派前直接以业务码 4 拒绝
 //!   （有效性判定在共享控制层 `control::caller_exists`，适配层不直接读写设置）。
 //! - 托管注册（bundle 显式设置 `DSH_LAUNCH_CONSOLE_MANAGED`）额外要求身份存在：
@@ -42,6 +47,7 @@ use serde_json::{json, Value};
 use dsh_launch_console::config;
 use dsh_launch_console::control::{self, Command, CtlError, Invocation};
 use dsh_launch_console::integration;
+use dsh_launch_console::settings::{DshInstallState, McpMode};
 
 /// 阻塞工具调用的并发上限（有界线程池：tokio blocking 池 + 这个闸门）。
 const MAX_CONCURRENT_TOOL_CALLS: usize = 4;
@@ -186,6 +192,7 @@ fn is_write_command(cmd: &Command) -> bool {
             | Command::Stop { .. }
             | Command::Open { .. }
             | Command::SettingsSet { .. }
+            | Command::Install { .. }
     )
 }
 
@@ -233,8 +240,6 @@ struct CreateParams {
     #[serde(default, deserialize_with = "de_opt_non_null")]
     profile: Option<String>,
     #[serde(default, deserialize_with = "de_opt_non_null")]
-    dsh_version: Option<String>,
-    #[serde(default, deserialize_with = "de_opt_non_null")]
     home: Option<String>,
     #[serde(default, deserialize_with = "de_opt_non_null")]
     own_home: Option<bool>,
@@ -244,6 +249,22 @@ struct CreateParams {
     ephemeral: bool,
     #[serde(default, deserialize_with = "de_opt_non_null")]
     ttl: Option<String>,
+    /// 实例的 MCP 模式：off（默认）/ read_only / write。
+    #[serde(default, deserialize_with = "de_opt_non_null")]
+    mcp: Option<McpMode>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct InstallParams {
+    /// 目标子实例（id 或名字）。带调用者身份时：全局调用者可操作任意非全局实例，
+    /// 非全局调用者只能操作自己的后代。
+    target: String,
+    /// 要安装的具体非空 DSH 版本号。
+    dsh_version: String,
+    /// 可选超时（沿用 30s / 30m / 1h / 秒数，默认 600s）。同步等待安装完成。
+    #[serde(default, deserialize_with = "de_opt_non_null")]
+    timeout: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -262,6 +283,10 @@ struct UpdateParams {
     home: Option<String>,
     #[serde(default, deserialize_with = "de_opt_non_null")]
     own_home: Option<bool>,
+    /// 实例的 MCP 模式：off / read_only / write；全局实例固定为 write
+    /// （传 off / read_only 返回业务码 4）。
+    #[serde(default, deserialize_with = "de_opt_non_null")]
+    mcp: Option<McpMode>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -320,7 +345,7 @@ struct SettingsSetParams {
     value: String,
 }
 
-// ------------------------------------------------------------------ 工具表（12 项）
+// ------------------------------------------------------------------ 工具表（13 项）
 
 #[tool_router]
 impl LauncherMcp {
@@ -336,7 +361,7 @@ impl LauncherMcp {
         Ok(result)
     }
 
-    #[tool(name = "instance_list", description = "列出实例，可按父子关系显示。", annotations(read_only_hint = true))]
+    #[tool(name = "instance_list", description = "列出实例，可按父子关系显示（只读，不受后代范围限制）。", annotations(read_only_hint = true))]
     async fn instance_list(
         &self,
         Parameters(p): Parameters<ListParams>,
@@ -344,7 +369,7 @@ impl LauncherMcp {
         Ok(self.run_invocation("instance_list", inv(Command::List { tree: p.tree }, false, 60)).await)
     }
 
-    #[tool(name = "instance_show", description = "查看指定实例配置与状态。", annotations(read_only_hint = true))]
+    #[tool(name = "instance_show", description = "查看指定实例配置与状态（只读，不受后代范围限制）。", annotations(read_only_hint = true))]
     async fn instance_show(
         &self,
         Parameters(p): Parameters<TargetParams>,
@@ -352,7 +377,7 @@ impl LauncherMcp {
         Ok(self.run_invocation("instance_show", inv(Command::Show { target: p.target }, false, 60)).await)
     }
 
-    #[tool(name = "instance_create", description = "创建实例并返回新 ID。")]
+    #[tool(name = "instance_create", description = "创建实例并返回新 ID。新实例默认未安装任何 DSH（不下载、不回落全局）；需要时随后调用 instance_install。带调用者身份时新实例挂在该调用者下；全局实例是所有非全局实例的母实例。旧参数 dsh_version 已移除。")]
     async fn instance_create(
         &self,
         Parameters(p): Parameters<CreateParams>,
@@ -368,17 +393,41 @@ impl LauncherMcp {
             name: p.name,
             port: p.port,
             profile: p.profile,
-            version: p.dsh_version,
+            version: None,
+            // MCP 创建固定为显式「不安装」：不套推荐版本、不使用全局安装。
+            install: Some(DshInstallState::None),
             home: p.home,
             own_home: p.own_home,
             parent: p.parent,
             ephemeral: p.ephemeral,
             ttl_secs,
+            mcp: p.mcp,
         };
         Ok(self.run_invocation("instance_create", inv(cmd, false, 60)).await)
     }
 
-    #[tool(name = "instance_update", description = "修改至少一项实例配置。")]
+    #[tool(name = "instance_install", description = "为指定子实例的自有目录安装具体 DSH 版本并选定它，随后可用 instance_start 启动。需写授权；全局实例调用者可操作任意非全局实例，非全局调用者仅可操作自己的后代；无调用者身份的第三方宿主 --allow-write 为用户级操作。同步等待并支持 timeout（默认 600s）；同版本幂等，超时业务码 6 并清理，可重试。")]
+    async fn instance_install(
+        &self,
+        Parameters(p): Parameters<InstallParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let timeout_secs = match &p.timeout {
+            Some(s) => match control::parse_duration(s) {
+                Ok(v) => v,
+                Err(e) => return Ok(business_error(e)),
+            },
+            None => dsh_launch_console::dsh::DEFAULT_INSTALL_TIMEOUT_SECS,
+        };
+        let cmd = Command::Install {
+            target: p.target,
+            version: p.dsh_version,
+            timeout_secs,
+        };
+        // 安装是同步完成整个流程（在线时由调用进程按锁执行后短控制同步），无需再轮询。
+        Ok(self.run_invocation("instance_install", inv(cmd, false, timeout_secs)).await)
+    }
+
+    #[tool(name = "instance_update", description = "修改至少一项实例配置。全局实例调用者可修改任意非全局实例；非全局调用者仅可修改自己的后代。全局实例自身固定字段受保护。")]
     async fn instance_update(
         &self,
         Parameters(p): Parameters<UpdateParams>,
@@ -390,6 +439,7 @@ impl LauncherMcp {
             &p.dsh_version,
             &p.home,
             &p.own_home,
+            &p.mcp,
         ) {
             return Ok(business_error(e));
         }
@@ -401,11 +451,12 @@ impl LauncherMcp {
             version: p.dsh_version,
             home: p.home,
             own_home: p.own_home,
+            mcp: p.mcp,
         };
         Ok(self.run_invocation("instance_update", inv(cmd, false, 60)).await)
     }
 
-    #[tool(name = "instance_delete", description = "删除实例，默认会清理自管数据。", annotations(destructive_hint = true))]
+    #[tool(name = "instance_delete", description = "删除实例，默认会清理自管数据。全局实例调用者可删除任意非全局实例；非全局调用者仅可删除自己的后代；全局实例自身不可删除。", annotations(destructive_hint = true))]
     async fn instance_delete(
         &self,
         Parameters(p): Parameters<DeleteParams>,
@@ -419,7 +470,7 @@ impl LauncherMcp {
         Ok(self.run_invocation("instance_delete", inv(cmd, false, 60)).await)
     }
 
-    #[tool(name = "instance_start", description = "启动实例并按选项等待就绪。")]
+    #[tool(name = "instance_start", description = "启动实例并按选项等待就绪。需写授权；全局实例调用者可启动任意非全局实例，非全局调用者仅可启动自己的后代；无调用者身份的第三方宿主 --allow-write 为用户级操作。")]
     async fn instance_start(
         &self,
         Parameters(p): Parameters<StartParams>,
@@ -441,7 +492,7 @@ impl LauncherMcp {
         Ok(self.run_invocation("instance_start", inv(cmd, wait, timeout_secs)).await)
     }
 
-    #[tool(name = "instance_stop", description = "停止实例，可不等待。")]
+    #[tool(name = "instance_stop", description = "停止实例，可不等待。需写授权；全局实例调用者可停止任意非全局实例，非全局调用者仅可停止自己的后代；无调用者身份的第三方宿主 --allow-write 为用户级操作。")]
     async fn instance_stop(
         &self,
         Parameters(p): Parameters<StopParams>,
@@ -451,7 +502,7 @@ impl LauncherMcp {
         Ok(self.run_invocation("instance_stop", inv(cmd, wait, 60)).await)
     }
 
-    #[tool(name = "instance_open", description = "在本机默认浏览器打开实例。", annotations(open_world_hint = true))]
+    #[tool(name = "instance_open", description = "在本机默认浏览器打开实例。需写授权；全局实例调用者可打开任意非全局实例，非全局调用者仅可打开自己的后代；无调用者身份的第三方宿主 --allow-write 为用户级操作。", annotations(open_world_hint = true))]
     async fn instance_open(
         &self,
         Parameters(p): Parameters<TargetParams>,
@@ -459,7 +510,7 @@ impl LauncherMcp {
         Ok(self.run_invocation("instance_open", inv(Command::Open { target: p.target }, false, 60)).await)
     }
 
-    #[tool(name = "instance_wait", description = "等待运行或停止。", annotations(read_only_hint = true))]
+    #[tool(name = "instance_wait", description = "等待运行或停止（只读观察，不受后代范围限制，对所有存在实例可用）。", annotations(read_only_hint = true))]
     async fn instance_wait(
         &self,
         Parameters(p): Parameters<WaitParams>,
@@ -479,7 +530,7 @@ impl LauncherMcp {
         Ok(self.run_invocation("instance_wait", inv(cmd, true, timeout_secs)).await)
     }
 
-    #[tool(name = "settings_get", description = "读取启动器设置。", annotations(read_only_hint = true))]
+    #[tool(name = "settings_get", description = "读取启动器设置（只读，不受后代范围限制）。", annotations(read_only_hint = true))]
     async fn settings_get(
         &self,
         Parameters(_): Parameters<EmptyParams>,
@@ -497,10 +548,10 @@ impl LauncherMcp {
     }
 }
 
-#[tool_handler(name = "dsh-launch-console", instructions = "本机 DSH Launch Console 控制工具。只读工具（status/instance_list/instance_show/instance_wait/settings_get）始终可用；写工具（instance_create/instance_update/instance_delete/instance_start/instance_stop/instance_open/settings_set）需宿主以 `mcp --allow-write` 显式授权。身份只来自启动环境，不能由工具参数指定；返回内容不含凭据。")]
+#[tool_handler(name = "dsh-launch-console", instructions = "本机 DSH Launch Console 控制工具（13 个工具）。只读工具（status/instance_list/instance_show/instance_wait/settings_get）始终可用且不受后代范围限制；写工具（instance_create/instance_update/instance_install/instance_delete/instance_start/instance_stop/instance_open/settings_set）需宿主以 `mcp --allow-write` 显式授权。全局实例的 MCP 模式固定为允许写入并自动注册，且是所有非全局实例的母实例：带调用实例身份时，全局调用者（identity=global）可创建并管理任意非全局实例（安装、修改、启动、停止、打开、删除，不论 parent_id），但不能操作全局实例自身（不可修改、删除、启停、打开自己）。非全局调用者只能创建并管理自己 parent_id 链上的后代；start/stop/open/update/install/delete 对自身、祖先、无关实例或 global 目标一律拒绝，身份失效拒写。无调用者身份的第三方宿主在 --allow-write 下为用户级操作。instance_create 默认创建未安装 DSH 的子实例（不回落全局）；需要时用 instance_install 指定版本安装。身份只来自启动环境，不能由工具参数指定；返回内容不含凭据。")]
 impl ServerHandler for LauncherMcp {
     fn get_info(&self) -> ServerConfig {
-        const INSTRUCTIONS: &str = "本机 DSH Launch Console 控制工具。只读工具（status/instance_list/instance_show/instance_wait/settings_get）始终可用；写工具（instance_create/instance_update/instance_delete/instance_start/instance_stop/instance_open/settings_set）需宿主以 `mcp --allow-write` 显式授权。身份只来自启动环境，不能由工具参数指定；返回内容不含凭据。";
+        const INSTRUCTIONS: &str = "本机 DSH Launch Console 控制工具（13 个工具）。只读工具（status/instance_list/instance_show/instance_wait/settings_get）始终可用且不受后代范围限制；写工具（instance_create/instance_update/instance_install/instance_delete/instance_start/instance_stop/instance_open/settings_set）需宿主以 `mcp --allow-write` 显式授权。全局实例的 MCP 模式固定为允许写入并自动注册，且是所有非全局实例的母实例：带调用实例身份时，全局调用者（identity=global）可创建并管理任意非全局实例（安装、修改、启动、停止、打开、删除，不论 parent_id），但不能操作全局实例自身（不可修改、删除、启停、打开自己）。非全局调用者只能创建并管理自己 parent_id 链上的后代；start/stop/open/update/install/delete 对自身、祖先、无关实例或 global 目标一律拒绝，身份失效拒写。无调用者身份的第三方宿主在 --allow-write 下为用户级操作。instance_create 默认创建未安装 DSH 的子实例（不回落全局）；需要时用 instance_install 指定版本安装。身份只来自启动环境，不能由工具参数指定；返回内容不含凭据。";
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 "dsh-launch-console",
@@ -558,6 +609,10 @@ const INSTANCE_FIELDS: &[&str] = &[
     "port",
     "profile",
     "version",
+    "dsh_install",
+    "dsh_installed",
+    "mcp",
+    "legacy_shared",
     "own_home",
     "parent_id",
     "parent_name",
@@ -583,6 +638,36 @@ fn pick(data: &Value, keys: &[&str]) -> Value {
 
 fn project_instance(v: &Value) -> Value {
     let mut out = pick(v, INSTANCE_FIELDS);
+    if let Some(r) = v.get("mcp_result") {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "mcp_result".to_string(),
+                pick(
+                    r,
+                    &[
+                        "code",
+                        "ok",
+                        "changed",
+                        "timed_out",
+                        "profile",
+                        "authorization_mode",
+                        "message",
+                    ],
+                ),
+            );
+        }
+    }
+    if let Some(r) = v.get("install_result") {
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert(
+                "install_result".to_string(),
+                pick(
+                    r,
+                    &["ok", "version", "already_installed", "changed", "message"],
+                ),
+            );
+        }
+    }
     if let Some(children) = v.get("children").and_then(|c| c.as_array()) {
         if let Some(obj) = out.as_object_mut() {
             obj.insert(
@@ -618,8 +703,8 @@ fn project_result(tool: &str, data: &Value) -> Value {
                 .unwrap_or_default();
             json!({ "instances": items })
         }
-        "instance_show" | "instance_create" | "instance_update" | "instance_start"
-        | "instance_stop" => project_instance(data),
+        "instance_show" | "instance_create" | "instance_update" | "instance_install"
+        | "instance_start" | "instance_stop" => project_instance(data),
         "instance_delete" => pick(
             data,
             &[
@@ -871,6 +956,10 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 async fn serve(allow_write: bool) -> i32 {
+    // MCP 进程按设置中的界面语言本地化 tr!/trf! 消息（含 install_result.message 与业务错误）。
+    dsh_launch_console::i18n::set(
+        dsh_launch_console::settings::Settings::load_language(),
+    );
     let caller = config::env_nonempty("DSH_LAUNCH_CONSOLE_INSTANCE")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -952,8 +1041,22 @@ mod tests {
         let u: UpdateParams = serde_json::from_str(r#"{"target":"x"}"#).unwrap();
         assert!(u.name.is_none() && u.port.is_none());
         assert!(serde_json::from_str::<UpdateParams>(r#"{"target":"x","profile":null}"#).is_err());
-        let c: CreateParams = serde_json::from_str(r#"{"name":"a","dsh_version":""}"#).unwrap();
-        assert_eq!(c.dsh_version.as_deref(), Some(""));
+        let c: CreateParams = serde_json::from_str(r#"{"name":"a"}"#).unwrap();
+        assert_eq!(c.name, "a");
+        // 旧 dsh_version 已从 MCP create schema 移除：传入按协议参数错误（反序列化失败）。
+        assert!(serde_json::from_str::<CreateParams>(
+            r#"{"name":"a","dsh_version":"0.3.0"}"#
+        )
+        .is_err());
+        let i: InstallParams =
+            serde_json::from_str(r#"{"target":"x","dsh_version":"0.3.0"}"#).unwrap();
+        assert_eq!(i.target, "x");
+        assert_eq!(i.dsh_version, "0.3.0");
+        assert!(serde_json::from_str::<InstallParams>(r#"{"target":"x"}"#).is_err());
+        assert!(serde_json::from_str::<InstallParams>(
+            r#"{"target":"x","dsh_version":"0.3.0","timeout":null}"#
+        )
+        .is_err());
         assert!(serde_json::from_str::<WaitParams>(r#"{"target":"x","state":"bogus"}"#).is_err());
     }
 
@@ -1051,5 +1154,151 @@ mod tests {
         let err = managed_read_only.write_authorization_error(true).unwrap();
         assert_eq!(err.code, control::EXIT_CONFLICT);
         assert!(err.message.contains("未授权写入"));
+    }
+
+    #[test]
+    fn tools_list_has_13_tools_and_install_schema_while_create_has_no_dsh_version() {
+        let tools = LauncherMcp::tool_router().list_all();
+        let names: std::collections::HashSet<String> =
+            tools.iter().map(|t| t.name.to_string()).collect();
+        for expected in [
+            "status",
+            "instance_list",
+            "instance_show",
+            "instance_create",
+            "instance_update",
+            "instance_install",
+            "instance_delete",
+            "instance_start",
+            "instance_stop",
+            "instance_open",
+            "instance_wait",
+            "settings_get",
+            "settings_set",
+        ] {
+            assert!(names.contains(expected), "tools/list 缺少 {}", expected);
+        }
+        assert_eq!(tools.len(), 13, "tools/list 必须正好 13 个工具");
+
+        let create = tools.iter().find(|t| t.name == "instance_create").unwrap();
+        let cprops = create.input_schema["properties"].as_object().unwrap();
+        assert!(cprops.contains_key("name"));
+        assert!(!cprops.contains_key("dsh_version"), "MCP create 不再暴露 dsh_version");
+
+        let install = tools.iter().find(|t| t.name == "instance_install").unwrap();
+        let iprops = install.input_schema["properties"].as_object().unwrap();
+        for k in ["target", "dsh_version", "timeout"] {
+            assert!(iprops.contains_key(k), "instance_install 缺少参数 {}", k);
+        }
+        let required: Vec<&str> = install.input_schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(required.contains(&"target"));
+        assert!(required.contains(&"dsh_version"));
+        assert!(!required.contains(&"timeout"), "timeout 是可选参数");
+        assert!(install.description.as_deref().unwrap_or("").contains("timeout"));
+        assert!(is_write_command(&Command::Install {
+            target: "x".into(),
+            version: "1.2.3".into(),
+            timeout_secs: 60
+        }));
+    }
+
+    #[test]
+    fn instructions_and_write_tools_describe_global_mother_semantics() {
+        let server = LauncherMcp::new(true, Some("global".to_string()), None);
+        let info = server.get_info();
+        let instr = info.instructions.unwrap_or_default();
+        for needle in [
+            "只读工具（status/instance_list/instance_show/instance_wait/settings_get）始终可用且不受后代范围限制",
+            "全局实例的 MCP 模式固定为允许写入并自动注册",
+            "所有非全局实例的母实例",
+            "全局调用者（identity=global）可创建并管理任意非全局实例",
+            "但不能操作全局实例自身",
+            "非全局调用者只能创建并管理自己 parent_id 链上的后代",
+            "start/stop/open/update/install/delete 对自身、祖先、无关实例或 global 目标一律拒绝",
+            "身份失效拒写",
+        ] {
+            assert!(instr.contains(needle), "MCP instructions 缺少要点 {needle}: {instr}");
+        }
+        assert!(
+            !instr.contains("修改/安装/删除仅限自己的后代"),
+            "旧的后代范围未覆盖 start/stop/open 的指令仍在: {instr}"
+        );
+        let tools = LauncherMcp::tool_router().list_all();
+        for name in [
+            "instance_create",
+            "instance_update",
+            "instance_delete",
+            "instance_install",
+            "instance_start",
+            "instance_stop",
+            "instance_open",
+        ] {
+            let tool = tools.iter().find(|t| t.name == name).unwrap();
+            let desc = tool.description.as_deref().unwrap_or("");
+            assert!(
+                desc.contains("全局实例") && desc.contains("非全局"),
+                "{name} 描述缺少全局/非全局权限说明: {desc}"
+            );
+        }
+        let install = tools.iter().find(|t| t.name == "instance_install").unwrap();
+        let desc = install.description.as_deref().unwrap_or("");
+        assert!(desc.contains("全局实例调用者可操作任意非全局实例"), "{desc}");
+        assert!(desc.contains("非全局调用者仅可操作自己的后代"), "{desc}");
+        assert!(desc.contains("无调用者身份的第三方宿主"), "{desc}");
+        assert!(desc.contains("用户级操作"), "{desc}");
+        let wait = tools.iter().find(|t| t.name == "instance_wait").unwrap();
+        let wait_desc = wait.description.as_deref().unwrap_or("");
+        assert!(
+            wait_desc.contains("只读观察") && wait_desc.contains("不受后代范围限制"),
+            "{wait_desc}"
+        );
+        for name in ["instance_start", "instance_stop", "instance_open"] {
+            let desc = tools.iter().find(|t| t.name == name).unwrap().description.as_deref().unwrap_or("");
+            assert!(
+                desc.contains("全局实例调用者可") && desc.contains("非全局调用者仅可") && desc.contains("用户级操作"),
+                "{name}: {desc}"
+            );
+        }
+    }
+
+    #[test]
+    fn install_projection_keeps_state_fields_and_drops_paths_and_tokens() {
+        let data = json!({
+            "id": "inst2",
+            "name": "child",
+            "version": "0.3.0-rc.4",
+            "dsh_install": {"source": "managed", "version": "0.3.0-rc.4"},
+            "dsh_installed": true,
+            "state": "stopped",
+            "token": "secret-token",
+            "home": "C:\\Users\\someone\\secret",
+            "install_result": {
+                "ok": true,
+                "version": "0.3.0-rc.4",
+                "already_installed": false,
+                "changed": true,
+                "message": "installed",
+                "log": "C:\\secret\\npm.log"
+            }
+        });
+        let out = project_result("instance_install", &data);
+        assert_eq!(out["id"], "inst2");
+        assert_eq!(out["dsh_install"]["source"], "managed");
+        assert_eq!(out["dsh_install"]["version"], "0.3.0-rc.4");
+        assert_eq!(out["dsh_installed"], true);
+        assert_eq!(out["version"], "0.3.0-rc.4");
+        assert_eq!(out["install_result"]["ok"], true);
+        assert_eq!(out["install_result"]["already_installed"], false);
+        assert!(out.get("token").is_none());
+        assert!(out.get("home").is_none());
+        assert!(out["install_result"].get("log").is_none(), "安装日志/路径不返回 MCP");
+        let text = out.to_string();
+        assert!(!text.contains("secret-token"));
+        assert!(!text.contains("Users"));
     }
 }

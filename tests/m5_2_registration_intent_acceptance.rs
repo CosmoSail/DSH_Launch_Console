@@ -17,7 +17,7 @@
 
 use dsh_launch_console::integration::{
     self, AuthorizationMode, IntentState, RegisterOptions, RegistrationCode, RegistrationJob,
-    RegistrationResult, RegistrationState, VERIFIED_DSH_VERSION,
+    RegistrationResult, RegistrationState,
 };
 use dsh_launch_console::settings::{InstanceConfig, Settings};
 use serde_json::Value;
@@ -25,6 +25,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// This acceptance session installs the historical DSH 0.3.0-rc.2 package as its
+/// managed version target; the product itself no longer pins any DSH version.
+const RC2_VERSION: &str = "0.3.0-rc.2";
 
 fn required_env(key: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| panic!("missing {key}; run via .dev/m5-qa/w44 runner"))
@@ -106,7 +110,7 @@ fn install_managed_version(app_data: &Path, instance_id: &str, dsh_package: &Pat
         .join("instances")
         .join(instance_id)
         .join("versions")
-        .join(VERIFIED_DSH_VERSION)
+        .join(RC2_VERSION)
         .join("node_modules")
         .join("@deepseek-ai");
     fs::create_dir_all(&link_parent).unwrap_or_else(|error| panic!("create {}: {error}", link_parent.display()));
@@ -132,7 +136,7 @@ fn install_managed_version(app_data: &Path, instance_id: &str, dsh_package: &Pat
     let entry = link.join("lib").join("bin.js");
     assert!(entry.is_file(), "managed DSH entry missing after junction: {}", entry.display());
     let pkg = read_json(&link.join("package.json"));
-    assert_eq!(pkg["version"].as_str(), Some(VERIFIED_DSH_VERSION));
+    assert_eq!(pkg["version"].as_str(), Some(RC2_VERSION));
     link
 }
 
@@ -141,7 +145,7 @@ fn managed_version_entry(app_data: &Path, instance_id: &str) -> PathBuf {
         .join("instances")
         .join(instance_id)
         .join("versions")
-        .join(VERIFIED_DSH_VERSION)
+        .join(RC2_VERSION)
         .join("node_modules")
         .join("@deepseek-ai")
         .join("dsh")
@@ -203,7 +207,7 @@ fn m5_2_registration_intent_acceptance() {
     let dsh_package = PathBuf::from(required_env("DSH_LAUNCH_CONSOLE_M5QA_DSH_PKG"));
     assert_eq!(
         read_json(&dsh_package.join("package.json"))["version"].as_str(),
-        Some(VERIFIED_DSH_VERSION)
+        Some(RC2_VERSION)
     );
     let appdata = PathBuf::from(required_env("APPDATA"));
     assert!(
@@ -244,7 +248,7 @@ fn m5_2_registration_intent_acceptance() {
         assert!(instance.own_home, "{id}: target must own its DSH_HOME");
         assert!(instance.home.trim().is_empty(), "{id}: target must use a self-managed home");
         assert_eq!(instance.profile_or_default(), "web");
-        assert_eq!(instance.version, VERIFIED_DSH_VERSION, "{id}: expected managed rc.2 target");
+        assert_eq!(instance.version, RC2_VERSION, "{id}: expected managed rc.2 target");
         instance
     };
     for id in all_ids {
@@ -291,7 +295,7 @@ fn m5_2_registration_intent_acceptance() {
     assert!(normal_created.status.bound, "{:?}", normal_created.status);
     assert_eq!(normal_created.status.state, Some(IntentState::Pending), "{:?}", normal_created.status);
     assert!(normal_created.status.read_only);
-    assert_eq!(normal_created.status.target_version.as_deref(), Some(VERIFIED_DSH_VERSION));
+    assert_eq!(normal_created.status.target_version.as_deref(), Some(RC2_VERSION));
     assert!(!normal_created.started(), "creation must not start the registration job");
     assert!(normal_created.status.message.contains("等待") || normal_created.status.message.contains("Pending"), "unexpected message: {}", normal_created.status.message);
     assert!(normal.intent_file.exists(), "Pending intent file missing");
@@ -303,7 +307,7 @@ fn m5_2_registration_intent_acceptance() {
     assert_eq!(intent_doc["authorization_mode"].as_str(), Some("read_only"));
     assert_eq!(intent_doc["instance_id"].as_str(), Some(normal_id));
     assert_eq!(intent_doc["profile"].as_str(), Some("web"));
-    assert_eq!(intent_doc["target_version"].as_str(), Some(VERIFIED_DSH_VERSION));
+    assert_eq!(intent_doc["target_version"].as_str(), Some(RC2_VERSION));
     assert!(same_path_text(intent_doc["dsh_home"].as_str().unwrap_or(""), &normal.instance_home));
     pass("M5.2-B create binds Pending only", "intent read_only/Pending; no record/bundle/profile write");
 
